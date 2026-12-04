@@ -9,7 +9,9 @@ import hashlib
 import inspect
 import json
 import os
-import random
+import re
+import warnings
+from importlib.metadata import PackageNotFoundError, version
 from types import FrameType
 from itertools import combinations
 from typing import Any
@@ -24,6 +26,24 @@ from .utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validat
     _validate_inputs, _check_split_indices_passed, collapse, VALID_SPLIT_TYPES
 
 MAX_OUTLIER_FRACTION_FOR_NAIVE_SPLIT = 0.7
+# JSONs written by earlier versions (global RNG, naive branch) may not reproduce their splits.
+FIRST_REPRODUCIBLE_VERSION = (2, 0, 0)
+# Libraries whose versions affect the split labels (symmetry analysis), recorded in the JSON.
+RECORDED_LIBRARIES = ("pymatgen", "spglib")
+
+
+def _installed_version(package: str) -> str | None:
+    """Return the installed version of `package`, or `None` if it is not installed."""
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return None
+
+
+def _version_tuple(version_str: str) -> tuple[int, ...]:
+    """Return the leading numeric release of a version string, e.g. `v1.3.4.dev1+g8a1` -> `(1, 3, 4)`."""
+    match = re.match(r"v?(\d+(?:\.\d+)*)", version_str)
+    return tuple(int(x) for x in match.group(1).split(".")) if match else ()
 
 
 def cifs_to_dict(directory: str | os.PathLike) -> dict[str, dict[str, Any]]:
@@ -90,13 +110,17 @@ class MatFold:
         original df are kept.
         :param keep_splitlabel_cols: Whether to keep the split label columns in the splits.
         :param write_data_checksums: Whether to write the checksums of the data in `df` and `bulk_dict` to json.
-        :param seed: Seed for selecting random subset of data and splits.
+        :param seed: Seed for selecting random subset of data and splits. Every random draw
+        (the `return_frac` subsample and each split) uses its own generator seeded with `seed`;
+        the global `random` and `np.random` streams are neither seeded nor used.
         """
         frame = inspect.currentframe()
         if frame is None:
             raise RuntimeError("Could not get current frame")
         keys, _, _, values = inspect.getargvalues(frame)
         self.serialized: dict = {"MatFold": f"v{__version__}"}
+        for library in RECORDED_LIBRARIES:
+            self.serialized[library] = _installed_version(library)
         bdh = hashlib.md5()
         for b in sorted(bulk_dict.keys()):
             bdh.update(b.encode("utf-8"))
@@ -120,8 +144,6 @@ class MatFold:
 
         self.return_frac = return_frac
         self.seed = seed
-        np.random.seed(self.seed)
-        random.seed(self.seed)
         if return_frac <= 0.0 or return_frac > 1.0:
             raise ValueError(
                 "Error: `return_frac` needs to be greater than 0.0 and less or equal to 1.0",
@@ -235,7 +257,7 @@ class MatFold:
                             0,
                         ),
                     )
-                    np.random.shuffle(keep_possibilities)
+                    self._rng().shuffle(keep_possibilities)
                     selection = list(keep_possibilities[:end_keep_index]) + list(
                         unique_nelements,
                     )
@@ -248,12 +270,20 @@ class MatFold:
             else:
                 keep_possibilities = sorted(unique_structures)
                 end_keep_index = int(np.round(return_frac * len(keep_possibilities), 0))
-                np.random.shuffle(keep_possibilities)
+                self._rng().shuffle(keep_possibilities)
                 selection = keep_possibilities[:end_keep_index]
 
             self.df = self.df[self.df["structureid"].isin(selection)]
 
         self.df["index"] = self.df.index
+
+    def _rng(self) -> np.random.Generator:
+        """Return a new random generator seeded with `self.seed`.
+
+        Each random draw starts from its own generator, so a split depends only on `seed`, the
+        inputs and the call's own parameters, not on earlier calls or the global RNG state.
+        """
+        return np.random.default_rng(self.seed)
 
     @classmethod
     def from_json(
@@ -273,6 +303,15 @@ class MatFold:
         or `create_loo_split` methods. The same `df` and `bulk_dict` used during the original 
         split creation must be provided to guarantee that the exact splits are regenerated.
 
+        A split depends only on `seed`, the inputs and the call's own parameters, not on splits
+        made before it on the same instance, so every JSON reproduces its own split. The
+        library versions matter too: symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) can
+        change between pymatgen/spglib versions. A `UserWarning` is issued when the JSON's
+        pymatgen or spglib version differs from the installed one, when the JSON was written
+        before MatFold v2.0.0 (its splits may differ; use the MatFold version that wrote it to
+        regenerate them), and when it holds no `data_checksums` while `enforce_checksums` is
+        `True` (then nothing is checked).
+
         :param df: Pandas dataframe with the first column containing strings of either form
         `<structureid>` or `<structureid>:<structuretag>` (where <structureid> refers to a
         bulk ID and <structuretag> refers to an identifier of a derivative structure). All
@@ -285,6 +324,8 @@ class MatFold:
         :param create_splits: Whether to create splits with the same json settings
         :param enforce_checksums: If `True`, checksums of the provided `df` and `bulk_dict` are
         compared to the checksums stored in the json_file. If they do not match, a error is raised.
+        If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is
+        checked and no checksum warning is issued.
         :param write_base_str: Base string for writing split files. 
         If not `None`, overwrites the value stored in the json_file.
         :param output_dir: Directory where split files are written to. 
@@ -296,9 +337,19 @@ class MatFold:
         with open(json_file) as f:
             serialized_dict = json.load(f)
 
+        _warn_on_json_versions(serialized_dict, json_file)
+        has_checksums = "data_checksums" in serialized_dict
+        if enforce_checksums and not has_checksums:
+            warnings.warn(
+                f"MatFold JSON {json_file} holds no `data_checksums`, so `df` and `bulk_dict` "
+                "cannot be checked against the data used to write it.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         serialized_dict["__init__"]["write_data_checksums"] = enforce_checksums
         mf = MatFold(df, bulk_dict, **serialized_dict["__init__"])
-        if enforce_checksums:
+        if enforce_checksums and has_checksums:
             bdh = hashlib.md5()
             for b in sorted(bulk_dict.keys()):
                 bdh.update(b.encode("utf-8"))
@@ -412,6 +463,10 @@ class MatFold:
         :param verbose: Whether to print detailed information during execution.
         :return: Tuple containing train, validation, and test DataFrames. 
         Validation DataFrame may be None if `validation_fraction` is 0.
+
+        The split depends only on `seed`, the inputs and this call's parameters, not on earlier
+        calls; `from_json` on the JSON written here reproduces it (with the same pymatgen and
+        spglib versions, which determine the symmetry labels).
         """
         if output_dir is None:
             output_dir = os.getcwd()
@@ -449,6 +504,8 @@ class MatFold:
             frame, str(path).replace(".csv", ".json")
         )
 
+        # One generator for both steps (trainval/test, then train/val) of this call.
+        rng = self._rng()
         trainval_df, test_df, trainval_labels, test_labels, naive_random_split_trainval_test = \
             self._create_train_test_splits(
                 None,
@@ -461,6 +518,7 @@ class MatFold:
                 default_test=default_test,
                 n_test_min=n_test_min,
                 verbose=verbose,
+                rng=rng,
             )
 
         if np.isclose(valf, 0.0):
@@ -483,6 +541,7 @@ class MatFold:
                     default_test=default_validation,
                     n_test_min=n_validation_min,
                     verbose=verbose,
+                    rng=rng,
                 )
 
             _check_split_dfs(self.df, [train_df, val_df, test_df], verbose=verbose)
@@ -555,6 +614,7 @@ class MatFold:
         default_test: list[str],
         n_test_min: int = 1,
         verbose: bool = False,
+        rng: np.random.Generator | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], bool]:
         """Create train and test splits based on the specified split type.
         
@@ -569,11 +629,15 @@ class MatFold:
         :param default_test: List of split labels which are put in the test set by default.
         :param n_test_min: Minimum number of labels in the test set.
         :param verbose: Whether to print detailed information during execution.
+        :param rng: Random generator for the label selection. If None, a new one seeded with
+        `self.seed` is used.
         :return: Tuple containing train and test DataFrames, bool containing whether naive random split 
         was utilized, train and test set labels.
         """
         if df is None:
             df = self.df.copy()
+        if rng is None:
+            rng = self._rng()
 
         default_train_indices_nelements = (
             list(df[df["nelements"].isin(keep_n_elements_in_train)].index)
@@ -651,14 +715,15 @@ class MatFold:
                 * (test_fraction - default_test_fraction)
                 / (train_fraction - default_train_fraction + test_fraction - default_test_fraction)
             )
-            test_set = random.sample(split_possibilities, test_size)
+            test_set = [split_possibilities[i] for i in rng.permutation(len(split_possibilities))[:test_size]]
             train_set = [item for item in split_possibilities if item not in test_set]
         else:
             found = False
             # Go through all combinations of split possibilities to find a combination that matches the requested train/test split fractions
             # within the tolerance. For large number of split possibilities, this can be slow. This will return the first combination 
             # that matches the requested split fractions and will not search for the most optimal one (instead, user can decrease `fraction_tolerance`).
-            random.shuffle(split_possibilities)  # to ensure that seed affects the search
+            # to ensure that seed affects the search
+            split_possibilities = [split_possibilities[i] for i in rng.permutation(len(split_possibilities))]
             for r in range(n_test_min, len(split_possibilities) + 1):
                 for indices in combinations(range(len(split_possibilities)), r):
                     test_set = [split_possibilities[i] for i in indices]
@@ -765,6 +830,10 @@ class MatFold:
         :param output_dir: Directory where the splits are written to.
         :param verbose: Whether to print out details during code execution.
         :return: None
+
+        The splits depend only on `seed`, the inputs and this call's parameters, not on earlier
+        calls; `from_json` on the JSON written here reproduces them (with the same pymatgen and
+        spglib versions, which determine the symmetry labels).
         """
         if output_dir is None:
             output_dir = os.getcwd()
@@ -1168,6 +1237,11 @@ class MatFold:
         :param output_dir: Directory where the splits are written to.
         :param verbose: Whether to print out details during code execution.
         :return: None
+
+        The split draws no random numbers; it depends only on the inputs (including the
+        `return_frac` subsample, which depends on `seed`) and this call's parameters. `from_json`
+        on the JSON written here reproduces it (with the same pymatgen and spglib versions,
+        which determine the symmetry labels).
         """
         if output_dir is None:
             output_dir = os.getcwd()
@@ -1276,6 +1350,40 @@ class MatFold:
 
         with open(path_serialized, "w") as f:
             json.dump(self.serialized, f, indent=4)
+
+def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) -> None:
+    """Warn if the JSON cannot reproduce its splits exactly with the installed versions.
+
+    :param serialized_dict: Loaded MatFold JSON.
+    :param json_file: Path of the JSON, for the warning messages.
+    """
+    json_version = str(serialized_dict.get("MatFold", "unknown"))
+    # Every JSON since v2.0.0 records the library versions; checking for them as well keeps
+    # development builds before the v2.0.0 tag (which report e.g. v1.3.4.dev1) from warning.
+    if (
+        _version_tuple(json_version) < FIRST_REPRODUCIBLE_VERSION
+        and not all(lib in serialized_dict for lib in RECORDED_LIBRARIES)
+    ):
+        warnings.warn(
+            f"MatFold JSON {json_file} was written by MatFold {json_version}, before v2.0.0. "
+            f"Its splits may differ under MatFold v{__version__} (random draws and label "
+            "selection changed); install the version that wrote it to regenerate them.",
+            UserWarning,
+            stacklevel=3,
+        )
+    for library in RECORDED_LIBRARIES:
+        if library not in serialized_dict:
+            continue
+        installed = _installed_version(library)
+        if serialized_dict[library] != installed:
+            warnings.warn(
+                f"MatFold JSON {json_file} was written with {library} {serialized_dict[library]}, "
+                f"but {library} {installed} is installed. Symmetry labels (and so the splits) "
+                "may differ.",
+                UserWarning,
+                stacklevel=3,
+            )
+
 
 def _get_unique_split_possibilities(
     df: pd.DataFrame,

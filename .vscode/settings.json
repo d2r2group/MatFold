@@ -18,4 +18,13 @@
     "python.testing.autoTestDiscoverOnSaveEnabled": true,
     "python.analysis.typeCheckingMode": "basic",
     "python.analysis.autoImportCompletions": false,
+    "cursorpyright.analysis.autoImportCompletions": false,
+    "cursorpyright.analysis.autoSearchPaths": true,
+    "cursorpyright.analysis.diagnosticSeverityOverrides": {
+        "reportMissingImports": "none"
+    },
+    "cursorpyright.analysis.extraPaths": [
+        "${workspaceFolder}/src"
+    ],
+    "cursorpyright.analysis.typeCheckingMode": "basic",
 }
