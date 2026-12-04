@@ -13,6 +13,7 @@ All rights reserved.
 import numbers
 import collections
 import os
+import warnings
 from collections import deque
 from itertools import repeat
 
@@ -501,18 +502,20 @@ def _check_split_indices_passed(
         )
     if min_train_test_factor is not None:
         if len(train_indices) < len(test_indices) * min_train_test_factor:
-            print(
-                f"Warning! Train set size ({len(train_indices)}) is smaller than "
+            warnings.warn(
+                f"Train set size ({len(train_indices)}) is smaller than "
                 f"test set size times min_train_test_factor ({len(test_indices)} * {min_train_test_factor} = "
                 f"{round(len(test_indices) * min_train_test_factor, 2)}).",
-                flush=True,
+                UserWarning,
+                stacklevel=3,
             )
             return False
     if len(train_indices) == 0 or len(test_indices) == 0:
-        print(
-            f"Warning! Either train (len={len(train_indices)}) or test "
+        warnings.warn(
+            f"Either train (len={len(train_indices)}) or test "
             f"(len={len(test_indices)}) set is empty and split cannot be created.",
-            flush=True,
+            UserWarning,
+            stacklevel=3,
         )
         return False
     return True

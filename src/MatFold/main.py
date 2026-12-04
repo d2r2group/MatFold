@@ -1308,43 +1308,6 @@ class MatFold:
             ),
         )
 
-    def create_splits(
-        self,
-        split_type: str,
-        n_inner_splits: int = 10,
-        n_outer_splits: int = 10,
-        fraction_upper_limit: float = 1.0,
-        fraction_lower_limit: float = 0.0,
-        keep_n_elements_in_train: list | int | None = None,
-        min_train_test_factor: float | None = None,
-        inner_equals_outer_split_strategy: bool = True,
-        write_base_str: str = "mf",
-        output_dir: str | os.PathLike | None = None,
-        verbose: bool = False,
-    ) -> None:
-        """Deprecated. Use `create_nested_splits` instead."""
-        import warnings
-
-        warnings.warn(
-            "`create_splits` is deprecated and will be removed in a future version. "
-            "Use `create_nested_splits` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.create_nested_splits(
-            split_type=split_type,
-            n_inner_splits=n_inner_splits,
-            n_outer_splits=n_outer_splits,
-            fraction_upper_limit=fraction_upper_limit,
-            fraction_lower_limit=fraction_lower_limit,
-            keep_n_elements_in_train=keep_n_elements_in_train,
-            min_train_test_factor=min_train_test_factor,
-            inner_equals_outer_split_strategy=inner_equals_outer_split_strategy,
-            write_base_str=write_base_str,
-            output_dir=output_dir,
-            verbose=verbose,
-        )
-
     def create_loo_split(
         self,
         split_type: str,

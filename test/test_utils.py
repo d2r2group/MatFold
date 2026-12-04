@@ -2,6 +2,7 @@
 
 import json
 import os
+import warnings
 
 import pandas as pd
 import pytest
@@ -60,16 +61,14 @@ def test_check_split_indices_passed():
     """Test the _check_split_indices_passed function."""
     with pytest.raises(ValueError):
         _check_split_indices_passed([0, 1, 2], [2, 3, 4], None)
-    check = _check_split_indices_passed([], [2, 3, 4], None)
-    assert not check
-    check = _check_split_indices_passed([0, 1, 2], [], None)
-    assert not check
-    check = _check_split_indices_passed([], [], None)
-    assert not check
-    check = _check_split_indices_passed([0, 1, 2, 3], [4], 0.3)
-    assert check
-    check = _check_split_indices_passed([0], [1, 2, 3, 4], 0.3)
-    assert not check
+    for train, test in [([], [2, 3, 4]), ([0, 1, 2], []), ([], [])]:
+        with pytest.warns(UserWarning, match="is empty and split cannot be created"):
+            assert not _check_split_indices_passed(train, test, None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _check_split_indices_passed([0, 1, 2, 3], [4], 0.3)
+    with pytest.warns(UserWarning, match="smaller than test set size"):
+        assert not _check_split_indices_passed([0], [1, 2, 3, 4], 0.3)
 
 def test_validate_train_validation_test_fractions():
     """Test the _validate_train_validation_test_fractions function."""
