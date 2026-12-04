@@ -39,7 +39,7 @@ classifiers = [
 Repository = "https://github.com/d2r2group/MatFold"
 
 [dependency-groups]
-dev = ["twine", "build", "pytest"]
+dev = ["twine", "build", "pytest", "ase"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

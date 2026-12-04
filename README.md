@@ -163,7 +163,7 @@ various types of cross-validation splits based on the following criteria
 def __init__(
         self,
         df: pd.DataFrame,
-        bulk_dict: dict[str, dict[str, Any]],
+        bulk_dict: dict[str, Any],
         return_frac: float = 1.0,
         always_include_n_elements: list[int] | int | None = None,
         cols_to_keep: list | None = None,
@@ -181,8 +181,9 @@ MatFold class constructor
 `<structureid>:<structuretag>` (where \<structureid> refers to a bulk ID and \<structuretag> refers to
 an identifier of a derivative structure). All other columns are optional and may be retained specifying the
 `cols_to_keep` parameter described below.
-- `bulk_dict`: Dictionary containing \<structureid> as keys and the corresponding bulk pymatgen
-dictionary as values.
+- `bulk_dict`: Dictionary containing \<structureid> as keys and the corresponding bulk structure as
+values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure`; `ase` itself is not imported)
+or a `Structure.as_dict()` dictionary.
 - `return_frac`: The fraction of the df dataset that is utilized during splitting.
 Must be larger than 0.0 and equal/less than 1.0 (=100%).
 - `always_include_n_elements`: A list of number of elements for which the corresponding materials are
@@ -191,6 +192,8 @@ always to be included in the dataset (for cases where `return_frac` < 1.0).
 original df are kept.
 - `keep_splitlabel_cols`: Whether to keep the split label columns in the splits.
 - `write_data_checksums`: Whether to write the checksums of the data in `df` and `bulk_dict` to json.
+Object cells in `df` are supported if they are pymatgen-like (`as_dict()`), ASE-like `Atoms` or numeric
+numpy arrays; any other unhashable cell raises a `ValueError`. The `bulk_dict` checksum covers only its keys.
 - `seed`: Seed for selecting random subset of data and splits.
 
 
@@ -201,7 +204,7 @@ original df are kept.
 def from_json(
         cls,
         df: pd.DataFrame,
-        bulk_dict: dict[str, dict[str, Any]],
+        bulk_dict: dict[str, Any],
         json_file: str | os.PathLike,
         create_splits: bool = True,
         enforce_checksums: bool = True,
@@ -221,8 +224,9 @@ split creation must be provided to guarantee that the exact splits are regenerat
 `<structureid>:<structuretag>` (where \<structureid> refers to a bulk ID and \<structuretag> refers to
 an identifier of a derivative structure). All other columns are optional and may be retained specifying the
 `cols_to_keep` parameter described below.
-- `bulk_dict`: Dictionary containing \<structureid> as keys and the corresponding bulk pymatgen
-dictionary as values.
+- `bulk_dict`: Dictionary containing \<structureid> as keys and the corresponding bulk structure as
+values (a pymatgen `Structure`, an ASE `Atoms` or a `Structure.as_dict()` dictionary; it need not be the
+form used to write the JSON, since only the keys are checksummed).
 - `json_file`: Location of JSON file that is created when MatFold is used to generate splits.
 - `create_splits`: Whether to create splits with the same json settings
 - `enforce_checksums`: If `True`, checksums of the provided `df` and `bulk_dict` are compared to the 
@@ -370,7 +374,7 @@ def create_loo_split(
         write_base_str: str = "mf",
         output_dir: str | os.PathLike | None = None,
         verbose: bool = False,
-    ) -> None:
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
 ```
 
 Create leave-one-out split based on `split_type`, specified `loo_label` and `keep_n_elements_in_train`.
@@ -393,5 +397,6 @@ in the test set by default (i.e., not k-folded). For example, '2' will keep all 
 
 **Returns**:
 
-None
+Tuple of the train and test DataFrames (with the `cols_to_keep` columns), holding the original
+objects of `df` (the CSV files hold their string form).
 

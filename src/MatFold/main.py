@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from pymatgen.core import Structure
+from pymatgen.core import IStructure, Lattice, Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from ._version import __version__
@@ -53,6 +53,150 @@ def _version_tuple(version_str: str) -> tuple[int, ...]:
     return tuple(int(x) for x in match.group(1).split(".")) if match else ()
 
 
+# Methods by which an ASE `Atoms`-like object is recognized (duck typing; `ase` is never imported).
+_ASE_LIKE_METHODS = ("get_cell", "get_chemical_symbols", "get_scaled_positions", "get_pbc")
+# Keys of `as_dict()` output that name the class or library version, not the data.
+_AS_DICT_META_KEYS = ("@module", "@class", "@version")
+
+
+def _is_ase_like(obj: Any) -> bool:
+    """Return whether `obj` looks like an ASE `Atoms` object."""
+    return all(callable(getattr(obj, m, None)) for m in _ASE_LIKE_METHODS)
+
+
+def _is_pymatgen_like(obj: Any) -> bool:
+    """Return whether `obj` has a callable `as_dict` (pymatgen `MSONable`-like)."""
+    return callable(getattr(obj, "as_dict", None))
+
+
+def _strip_as_dict_meta(obj: Any) -> Any:
+    """Return `obj` with the `@module`, `@class` and `@version` keys removed at every level."""
+    if isinstance(obj, dict):
+        return {k: _strip_as_dict_meta(v) for k, v in obj.items() if k not in _AS_DICT_META_KEYS}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_as_dict_meta(v) for v in obj]
+    return obj
+
+
+def _json_default(obj: Any) -> Any:
+    """Turn numpy values (e.g. in pymatgen `properties`) into JSON-serializable ones."""
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _array_bytes(arr: np.ndarray) -> bytes:
+    """Return dtype, shape and data of a numeric numpy array as bytes."""
+    if arr.dtype.hasobject:
+        raise TypeError("numpy arrays of dtype object are not supported")
+    arr = np.ascontiguousarray(arr)
+    return f"{arr.dtype.str}{arr.shape}".encode() + arr.tobytes()
+
+
+def _object_cell_bytes(cell: Any) -> bytes | None:
+    """Return a canonical byte form of a structure-like or array cell, or `None` for other cells.
+
+    numpy arrays: dtype, shape and data. ASE-like `Atoms`: symbols, cell, scaled positions and
+    pbc as fixed-dtype arrays. pymatgen-like objects: `as_dict()` as sorted-key JSON without the
+    `@module`, `@class` and `@version` keys. Floats are taken bit for bit (no tolerance).
+    """
+    if isinstance(cell, np.ndarray):
+        return b"ndarray:" + _array_bytes(cell)
+    if _is_ase_like(cell):
+        parts = [
+            np.array(cell.get_chemical_symbols(), dtype=str),
+            np.asarray(cell.get_cell(), dtype=np.float64),
+            np.asarray(cell.get_scaled_positions(wrap=False), dtype=np.float64),
+            np.asarray(cell.get_pbc(), dtype=np.bool_),
+        ]
+        return b"atoms:" + b"|".join(_array_bytes(x) for x in parts)
+    if _is_pymatgen_like(cell):
+        as_dict = _strip_as_dict_meta(cell.as_dict())
+        return b"as_dict:" + json.dumps(as_dict, sort_keys=True, default=_json_default).encode()
+    return None
+
+
+def _df_checksum(df: pd.DataFrame) -> int:
+    """Return the checksum of `df` (values and index) written to and checked from the JSON.
+
+    Columns holding only hashable values are hashed with `pd.util.hash_pandas_object`. In
+    object columns, pymatgen-like objects (`as_dict()`), ASE-like `Atoms` and numpy arrays are
+    first replaced by an md5 digest of a canonical byte form (see `_object_cell_bytes`), so the
+    checksum is equal for equal data across sessions and changes when, e.g., one atomic
+    position moves. It is exact: float values that differ in the last bit change it. Any other
+    unhashable cell raises a `ValueError`.
+    """
+    replaced: dict[Any, list] = {}
+    for column in df.columns:
+        values = df[column]
+        if values.dtype != object:
+            continue
+        new_values, changed = [], False
+        for cell in values:
+            try:
+                cell_bytes = _object_cell_bytes(cell)
+            except TypeError as err:
+                raise ValueError(
+                    f"Error: Cannot compute the data checksum of column `{column}`: {err}. "
+                    "Set `write_data_checksums=False` (or `enforce_checksums=False` in `from_json`) "
+                    "to skip the checksum.",
+                ) from err
+            if cell_bytes is None:
+                try:
+                    hash(cell)
+                except TypeError as err:
+                    raise ValueError(
+                        f"Error: Column `{column}` holds an unhashable value of type "
+                        f"`{type(cell).__name__}`, which the data checksum does not support "
+                        "(supported: hashable values, pymatgen-like objects with `as_dict()`, "
+                        "ASE-like `Atoms` and numeric numpy arrays). Set `write_data_checksums=False` "
+                        "(or `enforce_checksums=False` in `from_json`) to skip the checksum.",
+                    ) from err
+                new_values.append(cell)
+            else:
+                new_values.append(f"<{type(cell).__name__} md5:{hashlib.md5(cell_bytes).hexdigest()}>")
+                changed = True
+        if changed:
+            replaced[column] = new_values
+    if replaced:
+        df = df.copy()
+        for column, new_values in replaced.items():
+            df[column] = pd.Series(new_values, index=df.index, dtype=object)
+    row_hashes = np.array(pd.util.hash_pandas_object(df, index=True).values)
+    return int(hashlib.md5(row_hashes.tobytes()).hexdigest(), 16)
+
+
+def _bulk_dict_checksum(bulk_dict: dict[str, Any]) -> int:
+    """Return the checksum of the keys of `bulk_dict` (not its values, so any value form matches)."""
+    bdh = hashlib.md5()
+    for b in sorted(bulk_dict.keys()):
+        bdh.update(b.encode("utf-8"))
+    return int(bdh.hexdigest(), 16)
+
+
+def _to_structure(value: Any, structure_id: str) -> Structure:
+    """Return a pymatgen `Structure` from a `bulk_dict` value.
+
+    Accepts a `Structure` or `IStructure` (returned as is), an ASE-like `Atoms` (built from its
+    cell, symbols, scaled positions and pbc, without importing `ase`) or a `Structure.as_dict()`
+    dictionary.
+    """
+    if isinstance(value, IStructure):
+        return value
+    if _is_ase_like(value):
+        lattice = Lattice(np.asarray(value.get_cell(), dtype=np.float64),
+                          pbc=tuple(bool(x) for x in value.get_pbc()))
+        return Structure(lattice, value.get_chemical_symbols(), value.get_scaled_positions(wrap=False))
+    if isinstance(value, dict):
+        return Structure.from_dict(value)
+    raise TypeError(
+        f"Error: `bulk_dict` value of {structure_id} has type `{type(value).__name__}`; expected a "
+        "pymatgen `Structure`, an ASE `Atoms` or a `Structure.as_dict()` dictionary.",
+    )
+
+
 def cifs_to_dict(directory: str | os.PathLike) -> dict[str, dict[str, Any]]:
     """Convert a directory of cif files into a dictionary.
 
@@ -61,7 +205,7 @@ def cifs_to_dict(directory: str | os.PathLike) -> dict[str, dict[str, Any]]:
 
     :param directory: Directory where cif files are stored
     :return: Dictionary of cif files with keys '<filename>' (of `<filename>.cif`).
-    Can be used as input `bulk_df` to `MatFold` class
+    Can be used as input `bulk_dict` to `MatFold` class
     """
     output_dict = {}
     for x in os.listdir(directory):
@@ -93,7 +237,7 @@ class MatFold:
     def __init__(
         self,
         df: pd.DataFrame,
-        bulk_dict: dict[str, dict[str, Any]],
+        bulk_dict: dict[str, Any],
         return_frac: float = 1.0,
         always_include_n_elements: list[int] | int | None = None,
         cols_to_keep: list | None = None,
@@ -106,9 +250,12 @@ class MatFold:
         :param df: Pandas dataframe with the first column containing strings of either form `<structureid>` or
         `<structureid>:<structuretag>` (where <structureid> refers to a bulk ID and <structuretag> refers to
         an identifier of a derivative structure). All other columns are optional and may be retained specifying the
-        `cols_to_keep` parameter described below.
-        :param bulk_dict: Dictionary containing <structureid> as keys and the corresponding bulk pymatgen
-        dictionary as values.
+        `cols_to_keep` parameter described below. Columns may hold objects (e.g. pymatgen `Structure`s, ASE
+        `Atoms` or numpy arrays): the DataFrames returned by `create_train_validation_test_splits` and
+        `create_loo_split` hold the original objects, while the written CSV files hold their string form.
+        :param bulk_dict: Dictionary containing <structureid> as keys and the corresponding bulk structure as
+        values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure` from its cell, symbols and
+        scaled positions; `ase` itself is not imported) or a `Structure.as_dict()` dictionary.
         :param return_frac: The fraction of the df dataset that is utilized during splitting.
         Must be larger than 0.0 and equal/less than 1.0 (=100%).
         :param always_include_n_elements: A list of number of elements for which the corresponding materials are
@@ -117,6 +264,12 @@ class MatFold:
         original df are kept.
         :param keep_splitlabel_cols: Whether to keep the split label columns in the splits.
         :param write_data_checksums: Whether to write the checksums of the data in `df` and `bulk_dict` to json.
+        The `df` checksum covers all values and the index; object cells are supported if they are pymatgen-like
+        (`as_dict()`), ASE-like `Atoms` or numeric numpy arrays (hashed exactly, from a canonical byte form), and
+        any other unhashable cell raises a `ValueError`. pymatgen objects are slow to hash, mostly in their own
+        `as_dict()`: about 1 ms per 40-site `Structure` (~9 s for 10k rows); ASE `Atoms` take ~20 µs each. The
+        `bulk_dict` checksum covers only its keys, so `from_json` accepts any of the value forms above, whichever
+        was used to write the JSON.
         :param seed: Seed for selecting random subset of data and splits. Every random draw
         (the `return_frac` subsample and each split) uses its own generator seeded with `seed`;
         the global `random` and `np.random` streams are neither seeded nor used.
@@ -128,21 +281,8 @@ class MatFold:
         self.serialized: dict = {"MatFold": f"v{__version__}"}
         for library in RECORDED_LIBRARIES:
             self.serialized[library] = _installed_version(library)
-        bdh = hashlib.md5()
-        for b in sorted(bulk_dict.keys()):
-            bdh.update(b.encode("utf-8"))
         if write_data_checksums:
-            self.serialized["data_checksums"] = [
-                int(
-                    hashlib.md5(
-                        np.array(
-                            pd.util.hash_pandas_object(df, index=True).values
-                        ).tobytes(),
-                    ).hexdigest(),
-                    16,
-                ),
-                int(bdh.hexdigest(), 16),
-            ]
+            self.serialized["data_checksums"] = [_df_checksum(df), _bulk_dict_checksum(bulk_dict)]
         serialized_init: dict = {}
         for key in keys:
             if key not in ["self", "df", "bulk_dict"]:
@@ -182,7 +322,7 @@ class MatFold:
                 raise ValueError(f"Error: Structure {us} not in `bulk_df` data.")
 
         structures = {
-            id_: Structure.from_dict(bulk_dict[id_]) for id_ in unique_structures
+            id_: _to_structure(bulk_dict[id_], id_) for id_ in unique_structures
         }
 
         space_groups = {
@@ -296,7 +436,7 @@ class MatFold:
     def from_json(
         cls,
         df: pd.DataFrame,
-        bulk_dict: dict[str, dict[str, Any]],
+        bulk_dict: dict[str, Any],
         json_file: str | os.PathLike,
         create_splits: bool = True,
         enforce_checksums: bool = True,
@@ -323,9 +463,11 @@ class MatFold:
         `<structureid>` or `<structureid>:<structuretag>` (where <structureid> refers to a
         bulk ID and <structuretag> refers to an identifier of a derivative structure). All
         other columns are optional and may be retained specifying the `cols_to_keep` parameter
-        described below.
+        described below. Columns may hold objects, as described in `MatFold.__init__`.
         :param bulk_dict: Dictionary containing <structureid> as keys and the corresponding
-        bulk pymatgen dictionary as values.
+        bulk structure as values (a pymatgen `Structure`, an ASE `Atoms` or a
+        `Structure.as_dict()` dictionary; it need not be the form used to write the JSON,
+        since only the keys are checksummed).
         :param json_file: Location of JSON file that is created when MatFold is used to
         generate splits.
         :param create_splits: Whether to create splits with the same json settings
@@ -357,16 +499,7 @@ class MatFold:
         serialized_dict["__init__"]["write_data_checksums"] = enforce_checksums
         mf = MatFold(df, bulk_dict, **serialized_dict["__init__"])
         if enforce_checksums and has_checksums:
-            bdh = hashlib.md5()
-            for b in sorted(bulk_dict.keys()):
-                bdh.update(b.encode("utf-8"))
-            df_checksum = int(
-                hashlib.md5(
-                    np.array(pd.util.hash_pandas_object(df, index=True).values).tobytes()
-                ).hexdigest(),
-                16,
-            )
-            bd_checksum = int(bdh.hexdigest(), 16)
+            df_checksum, bd_checksum = mf.serialized["data_checksums"]
             if df_checksum != serialized_dict["data_checksums"][0]:
                 raise ValueError(
                     f"Error. Data in `df` might be different to the data used during "
@@ -488,7 +621,9 @@ class MatFold:
         :param write_base_str: Beginning string of generated file names of the written splits.
         :param output_dir: Directory where the files are written to.
         :param verbose: Whether to print detailed information during execution.
-        :return: Tuple containing train, validation, and test DataFrames. 
+        :return: Tuple containing train, validation, and test DataFrames.
+        They hold the `cols_to_keep` columns and the original objects of `df` (the CSV files
+        hold their string form).
         Validation DataFrame may be None if `validation_fraction` is 0.
 
         The split depends only on `seed`, the inputs and this call's parameters, not on earlier
@@ -826,7 +961,9 @@ class MatFold:
         :param write_base_str: Beginning string of csv file names of the written splits
         :param output_dir: Directory where the splits are written to.
         :param verbose: Whether to print out details during code execution.
-        :return: None
+        :return: None. The splits are only written as CSV files, which hold the string form of any
+        objects in `df` (unlike `create_train_validation_test_splits` and `create_loo_split`,
+        which also return DataFrames holding the original objects).
 
         The splits depend only on `seed`, the inputs and this call's parameters, not on earlier
         calls; `from_json` on the JSON written here reproduces them (with the same pymatgen and
@@ -1216,7 +1353,7 @@ class MatFold:
         write_base_str: str = "mf",
         output_dir: str | os.PathLike | None = None,
         verbose: bool = False,
-    ) -> None:
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Create leave-one-out split based on `split_type`, specified `loo_label` and `keep_n_elements_in_train`.
 
         The splits are saved in `output_dir` as csv files named
@@ -1233,7 +1370,8 @@ class MatFold:
         :param write_base_str: Beginning string of csv file names of the written splits
         :param output_dir: Directory where the splits are written to.
         :param verbose: Whether to print out details during code execution.
-        :return: None
+        :return: Tuple of the train and test DataFrames (with the `cols_to_keep` columns), holding the original
+        objects of `df` (the CSV files hold their string form).
 
         The split draws no random numbers; it depends only on the inputs (including the
         `return_frac` subsample, which depends on `seed`) and this call's parameters. `from_json`
@@ -1330,6 +1468,7 @@ class MatFold:
                 f"{self.return_frac}.csv",
             ),
         )
+        return train_df.loc[:, self.cols_to_keep], test_df.loc[:, self.cols_to_keep]
 
     def _save_serialized(
         self, frame: FrameType | None, path_serialized: str | os.PathLike
