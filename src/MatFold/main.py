@@ -25,7 +25,14 @@ from ._version import __version__
 from .utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validate_train_validation_test_fractions, \
     _validate_inputs, _check_split_indices_passed, collapse, VALID_SPLIT_TYPES
 
-MAX_OUTLIER_FRACTION_FOR_NAIVE_SPLIT = 0.7
+# Test-label selection (`_select_test_labels`): greedy fill attempts, each on a fresh shuffle,
+# before the combination search; and the number of combinations the search may check.
+GREEDY_FILL_ATTEMPTS = 50
+SEARCH_CHECK_BUDGET = 100_000
+# Split types whose materials carry several labels (a material goes to test if any is held out).
+MULTI_LABEL_SPLIT_TYPES = ("elements", "periodictablerows", "periodictablegroups")
+# Number of set bits of each byte value, to count materials in packed bit rows.
+_POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.int64)
 # JSONs written by earlier versions (global RNG, naive branch) may not reproduce their splits.
 FIRST_REPRODUCIBLE_VERSION = (2, 0, 0)
 # Libraries whose versions affect the split labels (symmetry analysis), recorded in the JSON.
@@ -445,6 +452,25 @@ class MatFold:
     ) -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFrame]:
         """Create train, validation, and test splits based on two specified split types.
 
+        The test labels (of `split_type_test`) are chosen first, then the validation labels
+        (of `split_type_validation`) from the rest, each by a seeded greedy random fill: the
+        labels are shuffled and walked once, and a label is held out if it keeps the held-out
+        fraction within `test_fraction + fraction_tolerance` and either fewer than `n_test_min`
+        labels are held out yet or it brings the fraction closer to the target. If no fill
+        meets the target and `n_test_min` after `GREEDY_FILL_ATTEMPTS` reshuffles, a
+        combination search with a budget of `SEARCH_CHECK_BUDGET` checks runs instead; a
+        `ValueError` is raised if it finds nothing. The summary JSON records the method used
+        (`split_method_trainval_test`, `split_method_train_val`: `"greedy"` or `"search"`).
+
+        Every material holding a held-out label goes to that set, so no train (or validation)
+        material holds a test label, except for materials kept in train by
+        `keep_n_elements_in_train` (counted in the summary as
+        `n_keep_n_elements_in_train_with_test_label`). Any label may be held out, including
+        frequent ones that fit under the target. The resulting fractions are centered on the
+        targets; when `n_test_min` (or `n_validation_min`) binds for element-type splits, they
+        tend to lie above them, as every held-out element sends all materials holding it to
+        that set.
+
         :param split_type_validation: String specifying the splitting type for the validation set.
         :param split_type_test: String specifying the splitting type for the test set.
         :param train_fraction: Fraction of the dataset to be used for training.
@@ -452,7 +478,8 @@ class MatFold:
         :param test_fraction: Fraction of the dataset to be used for testing.
         :param fraction_tolerance: Tolerance for the fraction of data in each split.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
-        in the train set by default. For example, '2' will keep all binaries in the training set.
+        in the train set by default. For example, '2' will keep all binaries in the training set, even those
+        holding a test or validation label.
         :param default_train: List of split labels which are put in the train set by default.
         :param default_validation: List of split labels which are put in the validation set by default.
         :param default_test: List of split labels which are put in the test set by default.
@@ -506,7 +533,7 @@ class MatFold:
 
         # One generator for both steps (trainval/test, then train/val) of this call.
         rng = self._rng()
-        trainval_df, test_df, trainval_labels, test_labels, naive_random_split_trainval_test = \
+        trainval_df, test_df, trainval_labels, test_labels, split_method_trainval_test = \
             self._create_train_test_splits(
                 None,
                 split_type_test,
@@ -526,10 +553,10 @@ class MatFold:
             train_df = trainval_df.copy()
             train_labels = trainval_labels.copy()
             val_df = None
-            naive_random_split_train_val = None
+            split_method_train_val = None
             val_labels = []
         else:
-            train_df, val_df, train_labels, val_labels, naive_random_split_train_val = \
+            train_df, val_df, train_labels, val_labels, split_method_train_val = \
                 self._create_train_test_splits(
                     trainval_df,
                     split_type_validation,
@@ -545,6 +572,13 @@ class MatFold:
                 )
 
             _check_split_dfs(self.df, [train_df, val_df, test_df], verbose=verbose)
+        # Train/val materials kept by `keep_n_elements_in_train` despite holding a test label.
+        n_kept_with_test_label = int(
+            (
+                trainval_df["nelements"].isin(keep_n_elements_in_train)
+                & _has_any_label(trainval_df, split_type_test, test_labels + default_test)
+            ).sum()
+        )
         summary = {
             "create_train_validation_test_splits": {
                 "split_type_validation": split_type_validation,
@@ -566,8 +600,9 @@ class MatFold:
             "n_train": len(train_df),
             "n_validation": len(val_df) if val_df is not None else 0,
             "n_test": len(test_df),
-            "naive_random_split_trainval_test": naive_random_split_trainval_test,
-            "naive_random_split_train_val": naive_random_split_train_val,
+            "split_method_trainval_test": split_method_trainval_test,
+            "split_method_train_val": split_method_train_val,
+            "n_keep_n_elements_in_train_with_test_label": n_kept_with_test_label,
             "n_train_set_labels": len(train_labels),
             "n_validation_set_labels": len(val_labels),
             "n_trainvalidation_set_labels": len(trainval_labels),
@@ -615,9 +650,15 @@ class MatFold:
         n_test_min: int = 1,
         verbose: bool = False,
         rng: np.random.Generator | None = None,
-    ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], bool]:
+    ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], str]:
         """Create train and test splits based on the specified split type.
-        
+
+        The test labels are chosen by `_select_test_labels` (greedy random fill, then a
+        budgeted combination search). A material goes to test if it holds any test label
+        (or `default_test` label), and to train otherwise. Materials kept by
+        `keep_n_elements_in_train` stay in train even if they hold a test label; any other
+        train material holding one raises a `ValueError`.
+
         :param df: DataFrame to split. If None, then self.df is used.
         :param split_type: String specifying the splitting type.
         :param train_fraction: Fraction of the dataset to use for training.
@@ -631,8 +672,8 @@ class MatFold:
         :param verbose: Whether to print detailed information during execution.
         :param rng: Random generator for the label selection. If None, a new one seeded with
         `self.seed` is used.
-        :return: Tuple containing train and test DataFrames, bool containing whether naive random split 
-        was utilized, train and test set labels.
+        :return: Tuple containing train and test DataFrames, train and test set labels, and the
+        label selection method (`"greedy"` or `"search"`).
         """
         if df is None:
             df = self.df.copy()
@@ -679,74 +720,27 @@ class MatFold:
                 f"`default_test` is larger than requested training set size ({test_fraction})."
             )
 
-        naive_random_split = False
-        if split_type == "index":
-            naive_random_split = True
-        else:
-            stats = self.split_statistics(split_type)
-            average_fraction = sum([stats[sp] for sp in split_possibilities]) / len(split_possibilities)
-            outliers = []
-            if verbose:
-                print(f"{average_fraction=}", flush=True)
-            # Split possibilities that have a larger fraction than the average (considering `fraction_tolerance`) are considered "outliers" 
-            # to determine whether to split naively (randomly, assuming every split label contributes equally to the test/training sets) or not. 
-            # The outliers are added to the training set by default.
-            for sp in split_possibilities:
-                frac = stats[sp]
-                if abs(frac - average_fraction) > fraction_tolerance:
-                    outliers.append(sp)
-            outlier_indices = _get_split_set_indices(df, outliers, [], split_type)
-            outlier_total_fraction = len(set(default_train_indices + outlier_indices)) / len(df.index)
-            if verbose:
-                print(f"{outliers=}\n {outlier_total_fraction=}", flush=True)
-            # If the fraction of outliers and default training is less than `MAX_OUTLIER_FRACTION_FOR_NAIVE_SPLIT` times `train_fraction`, 
-            # then do naive random splitting. This is a somewhat arbitrary threshold.
-            if outlier_total_fraction < MAX_OUTLIER_FRACTION_FOR_NAIVE_SPLIT * train_fraction:
-                default_train_indices = list(set(default_train_indices + outlier_indices))
-                default_train_fraction = len(default_train_indices) / len(df.index)
-                split_possibilities = [
-                    sp for sp in split_possibilities.copy() if sp not in outliers
-                ]
-                naive_random_split = True
+        coverage = _LabelCoverage(
+            df, split_type, split_possibilities, set(default_train_indices) | set(default_test_indices)
+        )
+        chosen, split_method = _select_test_labels(
+            coverage,
+            n_default_test=len(default_test_indices),
+            n_total=len(df.index),
+            test_fraction=test_fraction,
+            fraction_tolerance=fraction_tolerance,
+            n_test_min=n_test_min,
+            rng=rng,
+        )
+        chosen_set = set(chosen)
+        test_set = [split_possibilities[i] for i in sorted(chosen_set)]
+        train_set = [sp for i, sp in enumerate(split_possibilities) if i not in chosen_set]
 
-        if naive_random_split:
-            test_size = int(
-                len(split_possibilities)
-                * (test_fraction - default_test_fraction)
-                / (train_fraction - default_train_fraction + test_fraction - default_test_fraction)
-            )
-            test_set = [split_possibilities[i] for i in rng.permutation(len(split_possibilities))[:test_size]]
-            train_set = [item for item in split_possibilities if item not in test_set]
-        else:
-            found = False
-            # Go through all combinations of split possibilities to find a combination that matches the requested train/test split fractions
-            # within the tolerance. For large number of split possibilities, this can be slow. This will return the first combination 
-            # that matches the requested split fractions and will not search for the most optimal one (instead, user can decrease `fraction_tolerance`).
-            # to ensure that seed affects the search
-            split_possibilities = [split_possibilities[i] for i in rng.permutation(len(split_possibilities))]
-            for r in range(n_test_min, len(split_possibilities) + 1):
-                for indices in combinations(range(len(split_possibilities)), r):
-                    test_set = [split_possibilities[i] for i in indices]
-                    sp_test_indices = _get_split_set_indices(df, test_set, [], split_type)
-                    current_test_fraction = len(set(sp_test_indices + default_test_indices)) / len(df.index)
-                    if abs(current_test_fraction - test_fraction) <= fraction_tolerance:
-                        train_set = [
-                            item for item in split_possibilities if item not in test_set
-                        ]
-                        found = True
-                        break
-                if found:
-                    break
-            if not found:
-                raise ValueError(
-                    f"No combination of split_possibilities could be found such that the final training set fraction "
-                    f"of {train_fraction} is reached within tolerance {fraction_tolerance} "
-                    f"and minimum test set label number {n_test_min}."
-                )
-
+        # `default_train` labels count as train labels, so a material holding one next to
+        # unchosen candidates (multi-label types) goes to train.
         train_indices, test_indices = _get_train_test_indices(
             df,
-            train_set,
+            train_set + default_train,
             test_set,
             default_train_indices,
             default_test_indices,
@@ -756,7 +750,7 @@ class MatFold:
         if verbose:
             print(
                 f"_create_train_test_splits: "
-                f"{split_type=}, {train_fraction=}, {test_fraction=}, {naive_random_split=}\n"
+                f"{split_type=}, {train_fraction=}, {test_fraction=}, {split_method=}\n"
                 f"{len(default_train_indices)=} ({len(default_train_indices)/len(df)=:.3f}),\n"
                 f"{len(default_test_indices)=} ({len(default_test_indices)/len(df)=:.3f}),\n"
                 f"{len(train_indices)=} ({len(train_indices)/len(df)=:.3f}),\n"
@@ -782,9 +776,12 @@ class MatFold:
             None,
         )
         _check_split_dfs(df, [train_df, test_df], verbose=verbose)
+        _check_no_label_leak(
+            train_df, split_type, test_set + default_test, keep_n_elements_in_train
+        )
         if verbose:
             print(f"{len(train_df)/len(df)=:.3f}, {len(test_df)/len(df)=:.3f}")
-        return train_df, test_df, train_set, test_set, naive_random_split
+        return train_df, test_df, train_set, test_set, split_method
 
     def create_nested_splits(
         self,
@@ -1383,6 +1380,168 @@ def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) 
                 UserWarning,
                 stacklevel=3,
             )
+
+
+class _LabelCoverage:
+    """Count the materials that a set of candidate labels sends to test.
+
+    Materials in `excluded_indices` (the fixed train/test sets) are not counted. Single-label
+    types: labels don't overlap, so a set's count is the sum of per-label counts (no
+    materials x labels matrix, which `index` or `composition` would make far too large).
+    Multi-label types: one packed bit row per label over the materials, so a set's count is
+    the popcount of the OR of its rows.
+
+    A "state" is the running coverage of a set of labels: an int for single-label types, a
+    packed bit row for multi-label types.
+    """
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        split_type: str,
+        labels: list,
+        excluded_indices: set[int],
+    ) -> None:
+        """Index the materials of `df` not in `excluded_indices` by the `labels` they hold."""
+        free = df.loc[~df.index.isin(list(excluded_indices)), split_type]
+        position = {label: i for i, label in enumerate(labels)}
+        self.n_labels = len(labels)
+        self.multi_label = split_type in MULTI_LABEL_SPLIT_TYPES
+        if self.multi_label:
+            exploded = free.reset_index(drop=True).explode()
+            columns = exploded.map(position)
+            known = columns.notna().to_numpy()
+            bits = np.zeros((len(labels), len(free)), dtype=bool)
+            bits[columns[known].astype(int).to_numpy(), exploded.index[known].to_numpy()] = True
+            self._rows = np.packbits(bits, axis=1)
+        else:
+            counts = free.value_counts()
+            self._counts = [int(counts.get(label, 0)) for label in labels]
+
+    def empty(self) -> Any:
+        """Return the state of the empty label set."""
+        return np.zeros(self._rows.shape[1], dtype=np.uint8) if self.multi_label else 0
+
+    def add(self, state: Any, label_index: int) -> Any:
+        """Return `state` with the label at `label_index` added."""
+        if self.multi_label:
+            return state | self._rows[label_index]
+        return state + self._counts[label_index]
+
+    def count(self, state: Any) -> int:
+        """Return the number of materials covered by `state`."""
+        return int(_POPCOUNT[state].sum()) if self.multi_label else state
+
+    def count_of(self, label_indices: tuple[int, ...]) -> int:
+        """Return the number of materials covered by the labels at `label_indices`."""
+        if self.multi_label:
+            if not label_indices:
+                return 0
+            return self.count(np.bitwise_or.reduce(self._rows[list(label_indices)], axis=0))
+        return sum(self._counts[i] for i in label_indices)
+
+
+def _select_test_labels(
+    coverage: _LabelCoverage,
+    n_default_test: int,
+    n_total: int,
+    test_fraction: float,
+    fraction_tolerance: float,
+    n_test_min: int,
+    rng: np.random.Generator,
+) -> tuple[list[int], str]:
+    """Choose the test labels: a greedy random fill, then a budgeted combination search.
+
+    Greedy fill: shuffle the labels with `rng` and walk them once. Skip a label if the test
+    fraction would exceed `test_fraction + fraction_tolerance`; otherwise add it if fewer than
+    `n_test_min` labels are chosen, or if it brings the fraction strictly closer to
+    `test_fraction`. Success: the fraction is within `fraction_tolerance` and at least
+    `n_test_min` labels are chosen. Otherwise reshuffle, up to `GREEDY_FILL_ATTEMPTS` times.
+
+    Search: check combinations of `n_test_min` or more labels (in a shuffled order, smallest
+    first) and return the first within `fraction_tolerance`, after at most
+    `SEARCH_CHECK_BUDGET` checks.
+
+    :param coverage: Material counts of the candidate labels.
+    :param n_default_test: Number of materials in test by default (`default_test`).
+    :param n_total: Number of materials being split.
+    :param test_fraction: Requested test fraction.
+    :param fraction_tolerance: Allowed deviation from `test_fraction`.
+    :param n_test_min: Minimum number of test labels.
+    :param rng: Random generator for the shuffles.
+    :return: Indices of the chosen labels and the method that found them (`"greedy"` or
+    `"search"`).
+    :raises ValueError: If the search finds no combination or runs out of its budget.
+    """
+
+    def deviation(n_test: int) -> float:
+        return (n_default_test + n_test) / n_total - test_fraction
+
+    for _ in range(GREEDY_FILL_ATTEMPTS):
+        state, chosen = coverage.empty(), []
+        current = deviation(0)
+        for i in rng.permutation(coverage.n_labels).tolist():
+            new_state = coverage.add(state, i)
+            new = deviation(coverage.count(new_state))
+            if new > fraction_tolerance:
+                continue
+            if len(chosen) < n_test_min or abs(new) < abs(current):
+                state, current = new_state, new
+                chosen.append(i)
+        if abs(current) <= fraction_tolerance and len(chosen) >= n_test_min:
+            return chosen, "greedy"
+
+    hint = "Lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance`."
+    order = rng.permutation(coverage.n_labels).tolist()
+    n_checks = 0
+    for r in range(n_test_min, coverage.n_labels + 1):
+        for combination in combinations(order, r):
+            if n_checks == SEARCH_CHECK_BUDGET:
+                raise ValueError(
+                    f"No split labels found such that the test fraction is {test_fraction} within "
+                    f"tolerance {fraction_tolerance} with at least {n_test_min} labels: the greedy "
+                    f"fill failed {GREEDY_FILL_ATTEMPTS} times and the combination search gave up "
+                    f"after {SEARCH_CHECK_BUDGET} checks. {hint}"
+                )
+            n_checks += 1
+            if abs(deviation(coverage.count_of(combination))) <= fraction_tolerance:
+                return list(combination), "search"
+    raise ValueError(
+        f"No combination of split labels gives a test fraction of {test_fraction} within "
+        f"tolerance {fraction_tolerance} with at least {n_test_min} labels. {hint}"
+    )
+
+
+def _has_any_label(df: pd.DataFrame, split_type: str, labels: list) -> pd.Series:
+    """Return a boolean Series: whether each row of `df` holds any of `labels` (of `split_type`)."""
+    label_set = set(labels)
+    if split_type in MULTI_LABEL_SPLIT_TYPES:
+        return df[split_type].map(lambda row: not label_set.isdisjoint(row)).astype(bool)
+    return df[split_type].isin(label_set)
+
+
+def _check_no_label_leak(
+    train_df: pd.DataFrame,
+    split_type: str,
+    held_out_labels: list,
+    keep_n_elements_in_train: list[int],
+) -> None:
+    """Raise if a train material holds a held-out label, apart from `keep_n_elements_in_train` ones.
+
+    :param train_df: Train split (all columns).
+    :param split_type: String specifying the splitting type.
+    :param held_out_labels: Test labels, including `default_test` ones.
+    :param keep_n_elements_in_train: Element counts whose materials stay in train regardless.
+    :raises ValueError: If any other train material holds a held-out label.
+    """
+    leaked = _has_any_label(train_df, split_type, held_out_labels) & ~train_df[
+        "nelements"
+    ].isin(keep_n_elements_in_train)
+    if leaked.any():
+        raise ValueError(
+            f"Error. {int(leaked.sum())} train materials hold a held-out {split_type} label "
+            f"(first indices: {list(train_df.index[leaked][:5])})."
+        )
 
 
 def _get_unique_split_possibilities(

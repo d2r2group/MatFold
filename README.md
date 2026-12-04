@@ -289,7 +289,8 @@ Create train, validation, and test splits based on two specified split types.
 - `test_fraction`: Fraction of the dataset to be used for testing.
 - `fraction_tolerance`: Tolerance for the fraction of data in each split.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
-        in the train set by default. For example, '2' will keep all binaries in the training set.
+        in the train set by default. For example, '2' will keep all binaries in the training set, even those
+        holding a test or validation label.
 - `default_train`: List of split labels which are put in the train set by default.
 - `default_validation`: List of split labels which are put in the validation set by default.
 - `default_test`: List of split labels which are put in the test set by default.
