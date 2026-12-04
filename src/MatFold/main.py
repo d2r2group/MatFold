@@ -319,7 +319,7 @@ class MatFold:
 
         for us in unique_structures:
             if us not in bulk_dict:
-                raise ValueError(f"Error: Structure {us} not in `bulk_df` data.")
+                raise ValueError(f"Error: Structure {us} not in `bulk_dict` data.")
 
         structures = {
             id_: _to_structure(bulk_dict[id_], id_) for id_ in unique_structures
@@ -508,7 +508,7 @@ class MatFold:
                 )
             if bd_checksum != serialized_dict["data_checksums"][1]:
                 raise ValueError(
-                    "Error. Data in `bulk_df` might be different to the data used during "
+                    "Error. Data in `bulk_dict` might be different to the data used during "
                     "JSON file generation (only keys are part of checksum, not the "
                     "structures themselves). "
                     f"Error can be ignored (set `enforce_checksums` to False) if new data "
@@ -1329,7 +1329,7 @@ class MatFold:
         :param loo_label: Label specifying which single option is to be left out (i.e., constitute the test set).
         This label must be a valid option for the specified `split_type`.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
-        in the test set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
+        in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
         :param write_base_str: Beginning string of csv file names of the written splits
         :param output_dir: Directory where the splits are written to.
         :param verbose: Whether to print out details during code execution.
@@ -1658,7 +1658,7 @@ def _get_unique_split_possibilities(
 
     :param df: DataFrame containing the dataset.
     :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
-    in the test set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
+    in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
     :param split_type: String specifying the splitting type.
     :return: List of unique split labels.
     """

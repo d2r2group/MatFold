@@ -453,7 +453,7 @@ def _validate_inputs(
     equal to the number of inner test possiblities (i.e., each inner test set holds one possibility out
     for all possible options)
     :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
-    in the test set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
+    in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
     
     :return: None.
     """

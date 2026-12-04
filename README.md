@@ -50,10 +50,14 @@ a dictionary for initialization:
 The dataframe `df` has to contain as a first column the strings of either form `<structureid>` or
 `<structureid>:<structuretag>` (where `<structureid>` refers to a bulk ID and `<structuretag>` 
 refers to an identifier of a derivative structure). All other columns are optional and are 
-retained during the splitting process by default. 
+retained during the splitting process by default. Columns may hold objects such as pymatgen `Structure`s,
+ASE `Atoms` or numpy arrays: the DataFrames returned by `create_train_validation_test_splits` and
+`create_loo_split` hold the original objects, while the written CSV files hold their string form
+(`create_nested_splits` only writes CSV files).
 
-The dictionary `bulk_dict` has to contain `<structureid>` as keys and the corresponding bulk pymatgen
-dictionary as values. This dictionary can also be directly created from cif files 
+The dictionary `bulk_dict` has to contain `<structureid>` as keys and the corresponding bulk structures
+as values: pymatgen `Structure`s, ASE `Atoms` (converted to `Structure`s; `MatFold` does not import `ase`)
+or `Structure.as_dict()` dictionaries. This dictionary can also be directly created from cif files 
 using the convenience function `cifs_to_dict`. The user should ensure that all bulk structures that 
 are referred to in the `df` labels are provided in `bulk_dict` (and each string 
 specifying `structureid` should match).
@@ -90,7 +94,49 @@ to leave-one-out cross-validation).
 
 The user can also create a single leave-one-out split (rather than all possible splits) by utilizing the class 
 function `create_loo_split` while specifying a single label that is to be held out in `loo_label` for 
-the specified `split_type`.
+the specified `split_type`. It returns the train and test DataFrames.
+
+### Train/Validation/Test Splits
+
+The class function `create_train_validation_test_splits` creates a single train/validation/test split, holding out
+labels of `split_type_test` for the test set and then labels of `split_type_validation` for the validation set.
+For each set, the labels are chosen by a seeded greedy random fill: the labels are shuffled and walked once, and a
+label is held out if the held-out fraction does not exceed `test_fraction + fraction_tolerance` and either fewer than
+`n_test_min` labels are held out yet or the label brings the fraction closer to the target. Any label may be held
+out, including frequent ones (*e.g.*, a common element) as long as they fit under the target.
+Every material holding a held-out label goes to that set, so no train or validation material holds a test label
+(except those kept by `keep_n_elements_in_train`, see below).
+
+- The resulting fractions are centered on the requested ones. When `n_test_min` (or `n_validation_min`) binds for
+  element-type splits (`elements`, `periodictablerows`, `periodictablegroups`), they tend to lie above the target,
+  because every held-out element sends all materials containing it to that set.
+- If no fill meets the target fraction and minimum label count after a fixed number of reshuffles
+  (`MatFold.main.GREEDY_FILL_ATTEMPTS`), a combination search runs instead. It checks a limited number of combinations
+  (`MatFold.main.SEARCH_CHECK_BUDGET`) and otherwise raises a `ValueError`; lower `n_test_min`
+  (or `n_validation_min`) or raise `fraction_tolerance` in that case.
+- `keep_n_elements_in_train` takes precedence over held-out labels: the materials it keeps in train may contain a
+  test or validation label (for example, `keep_n_elements_in_train=2` keeps every binary in train, including
+  binaries with a held-out element). The same applies in `create_nested_splits` and `create_loo_split`.
+
+Besides the CSV files, the function writes a `.summary.json` file. Its fields `split_method_trainval_test` and
+`split_method_train_val` record how the labels were chosen (`"greedy"` or `"search"`), and
+`n_keep_n_elements_in_train_with_test_label` counts the train/validation materials kept by
+`keep_n_elements_in_train` that contain a test label.
+
+### Reproducibility
+
+Every split function writes a JSON file from which the class function `from_json` regenerates the same split.
+A split depends only on `seed`, the data and the parameters of that call, not on splits made earlier on the
+same `MatFold` instance. `MatFold` neither seeds nor uses the global `random` and `np.random` streams.
+
+The JSON also records the installed `MatFold`, `pymatgen` and `spglib` versions, since the symmetry labels
+(`sgnum`, `pointgroup`, `crystalsys`) can change between pymatgen/spglib versions. `from_json` issues a
+`UserWarning` when
+
+- the JSON's pymatgen or spglib version differs from the installed one;
+- the JSON was written before `MatFold` v2.0.0 (its splits may differ; install the version that wrote it to
+  regenerate them);
+- the JSON holds no data checksums while `enforce_checksums=True` (then `df` and `bulk_dict` cannot be checked).
 
 ### Example Use
 
@@ -114,7 +160,14 @@ print(stats)  # print out statistics for the `crystalsys` split strategy
 # split being leave-one-out and the inner splits being split into 5.
 mf.create_nested_splits('crystalsys', n_outer_splits=0, n_inner_splits=5, output_dir='./output/', verbose=True)
 # Create a single leave-one-out split where Iron is held out from the dataset
-mf.create_loo_split('elements', 'Fe', output_dir='./output/', verbose=True)
+train_df, test_df = mf.create_loo_split('elements', 'Fe', output_dir='./output/', verbose=True)
+# Create a train/validation/test split holding out elements for the test set and
+# space groups for the validation set
+train_df, val_df, test_df = mf.create_train_validation_test_splits(
+    'sgnum', 'elements', train_fraction=0.7, validation_fraction=0.1, test_fraction=0.2,
+    output_dir='./output/')
+# Regenerate the train/validation/test split from its JSON file
+mf2 = MatFold.from_json(df, bulk_dict, './output/mf.sgnum-val_elements-test_0.7-0.1-0.2.json')
 ```
 
 ## Code Documentation
@@ -137,7 +190,7 @@ and values 'pymatgen dictionary' (parsed from `<filename>.cif`)
 **Returns**:
 
 Dictionary of cif files with keys '\<filename>' (of `<filename>.cif`).
-Can be used as input `bulk_df` to `MatFold` class.
+Can be used as input `bulk_dict` to `MatFold` class.
 
 ### Class `MatFold`
 
@@ -193,8 +246,11 @@ original df are kept.
 - `keep_splitlabel_cols`: Whether to keep the split label columns in the splits.
 - `write_data_checksums`: Whether to write the checksums of the data in `df` and `bulk_dict` to json.
 Object cells in `df` are supported if they are pymatgen-like (`as_dict()`), ASE-like `Atoms` or numeric
-numpy arrays; any other unhashable cell raises a `ValueError`. The `bulk_dict` checksum covers only its keys.
-- `seed`: Seed for selecting random subset of data and splits.
+numpy arrays (hashed exactly; about 1 ms per 40-site pymatgen `Structure`); any other unhashable cell raises a
+`ValueError` (set `write_data_checksums=False` to skip the checksums). The `bulk_dict` checksum covers only its keys.
+- `seed`: Seed for selecting random subset of data and splits. Every random draw (the `return_frac`
+subsample and each split) uses its own generator seeded with `seed`; the global `random` and `np.random`
+streams are neither seeded nor used.
 
 
 #### from\_json
@@ -214,9 +270,13 @@ def from_json(
     ) -> MatFold:
 ```
 
-Previously generated by the `create_nested_splits`, `create_train_validation_test_splits`, 
+Reconstruct a `MatFold` class instance, along with its associated splits, from a JSON file
+previously generated by the `create_nested_splits`, `create_train_validation_test_splits`, 
 or `create_loo_split` methods. The same `df` and `bulk_dict` used during the original 
 split creation must be provided to guarantee that the exact splits are regenerated.
+Each JSON reproduces its own split, regardless of the splits made before it on the same instance.
+A `UserWarning` is issued on a pymatgen/spglib version mismatch, for a JSON written before v2.0.0,
+and for a JSON without data checksums when `enforce_checksums=True` (see [Reproducibility](#reproducibility)).
 
 **Arguments**:
 
@@ -285,6 +345,11 @@ def create_train_validation_test_splits(
 ```
 Create train, validation, and test splits based on two specified split types.
 
+The test labels are chosen first, then the validation labels from the rest, each by a seeded greedy random fill
+with a budgeted combination search as fallback (see [Train/Validation/Test Splits](#trainvalidationtest-splits)).
+The splits are saved in `output_dir` as `<write_base_str>.<split_type_validation>-val_<split_type_test>-test_<train>-<validation>-<test>.<train/validation/test>.csv`,
+together with a `.summary.json` and a `.json` file (for `from_json`) of the same base name.
+
 **Arguments**:
 - `split_type_validation`: String specifying the splitting type for the validation set.
 - `split_type_test`: String specifying the splitting type for the test set.
@@ -293,8 +358,8 @@ Create train, validation, and test splits based on two specified split types.
 - `test_fraction`: Fraction of the dataset to be used for testing.
 - `fraction_tolerance`: Tolerance for the fraction of data in each split.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
-        in the train set by default. For example, '2' will keep all binaries in the training set, even those
-        holding a test or validation label.
+in the train set by default. For example, '2' will keep all binaries in the training set, even those
+holding a test or validation label.
 - `default_train`: List of split labels which are put in the train set by default.
 - `default_validation`: List of split labels which are put in the validation set by default.
 - `default_test`: List of split labels which are put in the test set by default.
@@ -306,7 +371,8 @@ Create train, validation, and test splits based on two specified split types.
 
 **Returns**:
 
-Tuple containing train, validation, and test DataFrames. 
+Tuple containing train, validation, and test DataFrames (with the `cols_to_keep` columns), holding the
+original objects of `df` (the CSV files hold their string form).
 Validation DataFrame may be None if `validation_fraction` is 0.
 
 ### create\_nested\_splits
@@ -350,7 +416,7 @@ this limit then the corresponding indices will be forced to be in the training s
 - `fraction_lower_limit`: If a split possiblity is represented in the dataset with a fraction below
 this limit then the corresponding indices will be forced to be in the training set by default.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
-in the test set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
+in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
 - `min_train_test_factor`: Minimum factor that the training set needs to be
 larger (for factors greater than 1.0) than the test set.
 - `inner_equals_outer_split_strategy`: If true, then the inner splitting strategy used is equal to
@@ -361,7 +427,7 @@ the outer splitting strategy, if false, then inner splitting strategy is random 
 
 **Returns**:
 
-None
+None. The splits are only written as CSV files, which hold the string form of any objects in `df`.
 
 ### create\_loo\_split
 
@@ -390,7 +456,7 @@ utilizing the class function `from_json` and is named `<write_base_str>.<split_t
 - `loo_label`: Label specifying which single option is to be left out (i.e., constitute the test set).
 This label must be a valid option for the specified `split_type`.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
-in the test set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
+in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
 - `write_base_str`: Beginning string of csv file names of the written splits
 - `output_dir`: Directory where the splits are written to
 - `verbose`: Whether to print out details during code execution.
