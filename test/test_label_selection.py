@@ -1,4 +1,4 @@
-"""Tests for the test-label selection of `create_train_validation_test_splits` (plan step 2).
+"""Tests for the test-label selection of `create_train_validation_test_splits`.
 
 The labels are chosen by a seeded greedy random fill, with a budgeted combination search as
 fallback. No train/validation material may contain a held-out label, except those kept in
@@ -58,6 +58,12 @@ def repo_data():
     with open(TEST_DIR + "test.json") as fp:
         cifs = json.load(fp)
     return pd.read_csv(TEST_DIR + "test.csv", header=None), cifs
+
+
+@pytest.fixture(scope="module")
+def repo_mf(repo_data):
+    """A `MatFold` instance on the repository's test data."""
+    return MatFold(*repo_data)
 
 
 def _split(mf, out_dir, split_type, **kwargs):
@@ -192,7 +198,7 @@ def test_search_when_fill_cannot_reach_n_test_min(oxide_data, tmp_path):
 
 
 def test_keep_n_elements_count_in_summary(oxide_data, tmp_path):
-    """Binaries kept in train may hold a test element (D3); the summary counts them."""
+    """Binaries kept in train may hold a test element; the summary counts them."""
     df, bulk = oxide_data
     mf = MatFold(df, bulk)
     train_df, val_df, _, summary = _split(mf, tmp_path, "elements", keep_n_elements_in_train=2)
@@ -210,6 +216,48 @@ def test_default_train_label_with_element_split(oxide_data, tmp_path):
     train_df, val_df, test_df, summary = _split(mf, tmp_path, "elements", default_train=["O"])
     assert len(train_df) + len(val_df) + len(test_df) == len(mf.df)
     assert "O" not in summary["test_set_labels"] + summary["validation_set_labels"]
+
+
+@pytest.mark.parametrize("parameter", ["default_test", "default_validation"])
+def test_kept_materials_with_default_label_raise(repo_mf, tmp_path, parameter):
+    """Binaries kept in train that hold a `default_test`/`default_validation` label raise up front.
+
+    9 binaries hold Co; without `keep_n_elements_in_train` the same split runs.
+    """
+    with pytest.raises(ValueError, match=rf"9 materials kept .* `{parameter}` labels \['Co'\]"):
+        repo_mf.create_train_validation_test_splits(
+            "elements", "elements", **FRACTIONS, keep_n_elements_in_train=2, **{parameter: ["Co"]},
+            output_dir=tmp_path,
+        )
+    assert list(tmp_path.iterdir()) == []
+    repo_mf.create_train_validation_test_splits(
+        "elements", "elements", **FRACTIONS, **{parameter: ["Co"]}, output_dir=tmp_path
+    )
+
+
+def test_kept_materials_without_default_label_pass(repo_mf, tmp_path):
+    """A `default_test` label that only non-kept materials hold (V: no binary) does not raise."""
+    repo_mf.create_train_validation_test_splits(
+        "elements", "elements", **FRACTIONS, keep_n_elements_in_train=2, default_test=["V"],
+        output_dir=tmp_path,
+    )
+
+
+@pytest.mark.parametrize(
+    "defaults, names",
+    [
+        ({"default_train": ["Co"], "default_test": ["Co"]}, ("default_train", "default_test")),
+        ({"default_train": ["Co"], "default_validation": ["Co"]}, ("default_train", "default_validation")),
+        ({"default_validation": ["Co"], "default_test": ["Co"]}, ("default_validation", "default_test")),
+    ],
+)
+def test_overlapping_default_labels_raise(repo_mf, tmp_path, defaults, names):
+    """A label in two `default_*` lists raises a clear `ValueError` before any file is written."""
+    with pytest.raises(ValueError, match=rf"\['Co'\].*`{names[0]}` and `{names[1]}`"):
+        repo_mf.create_train_validation_test_splits(
+            "elements", "elements", **FRACTIONS, **defaults, output_dir=tmp_path
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_impossible_split_raises_quickly(repo_data, tmp_path):

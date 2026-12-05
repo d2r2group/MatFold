@@ -5,6 +5,7 @@ and analyzing model performance across different materials categories.
 """
 
 from __future__ import annotations
+import copy
 import hashlib
 import inspect
 import json
@@ -23,7 +24,7 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from ._version import __version__
 from .utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validate_train_validation_test_fractions, \
-    _validate_inputs, _check_split_indices_passed, collapse, VALID_SPLIT_TYPES
+    _validate_inputs, _check_split_indices_passed, VALID_SPLIT_TYPES
 
 # Test-label selection (`_select_test_labels`): greedy fill attempts, each on a fresh shuffle,
 # before the combination search; and the number of combinations the search may check.
@@ -85,6 +86,13 @@ def _json_default(obj: Any) -> Any:
     if isinstance(obj, np.generic):
         return obj.item()
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _json_param_default(obj: Any) -> Any:
+    """Turn paths and numpy values in split parameters into JSON-serializable ones."""
+    if isinstance(obj, os.PathLike):
+        return os.fspath(obj)
+    return _json_default(obj)
 
 
 def _array_bytes(arr: np.ndarray) -> bytes:
@@ -286,8 +294,10 @@ class MatFold:
         serialized_init: dict = {}
         for key in keys:
             if key not in ["self", "df", "bulk_dict"]:
-                serialized_init[key] = values[key]
+                serialized_init[key] = copy.deepcopy(values[key])
         self.serialized["__init__"] = serialized_init
+        # `from_json` turns this off so that regenerating splits leaves its source JSON untouched.
+        self._write_split_json = True
 
         self.return_frac = return_frac
         self.seed = seed
@@ -304,7 +314,7 @@ class MatFold:
         if cols_to_keep is None:
             self.cols_to_keep = list(df.columns)
         else:
-            self.cols_to_keep = cols_to_keep
+            self.cols_to_keep = list(cols_to_keep)
 
         self.df = df.copy()
         if len(str(self.df.iloc[0, 0]).split(":")) <= 2:
@@ -375,9 +385,12 @@ class MatFold:
         ]
 
         if keep_splitlabel_cols:
-            self.cols_to_keep.extend(["structureid", "composition", "chemsys", "sgnum",
-                                      "pointgroup", "crystalsys", "elements", "nelements",
-                                      "periodictablerows", "periodictablegroups"])
+            self.cols_to_keep.extend(
+                col for col in ["structureid", "composition", "chemsys", "sgnum",
+                                "pointgroup", "crystalsys", "elements", "nelements",
+                                "periodictablerows", "periodictablegroups"]
+                if col not in self.cols_to_keep
+            )
 
         if return_frac < 1.0:
             if len(always_include_n_elements) > 0:
@@ -470,7 +483,8 @@ class MatFold:
         since only the keys are checksummed).
         :param json_file: Location of JSON file that is created when MatFold is used to
         generate splits.
-        :param create_splits: Whether to create splits with the same json settings
+        :param create_splits: Whether to create splits with the same json settings. The split CSVs and
+        summary are written; the split JSON is not, so `json_file` is never overwritten.
         :param enforce_checksums: If `True`, checksums of the provided `df` and `bulk_dict` are
         compared to the checksums stored in the json_file. If they do not match, a error is raised.
         If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is
@@ -526,44 +540,40 @@ class MatFold:
                 serialized_dict["split_parameters"]["output_dir"] = output_dir
             if verbose is not None:
                 serialized_dict["split_parameters"]["verbose"] = verbose
-            if serialized_dict["split_function_called"] == "create_nested_splits":
-                mf.create_nested_splits(**serialized_dict["split_parameters"])
-            elif serialized_dict["split_function_called"] == "create_loo_split":
-                mf.create_loo_split(**serialized_dict["split_parameters"])
-            elif serialized_dict["split_function_called"] == "create_train_validation_test_splits":
-                mf.create_train_validation_test_splits(**serialized_dict["split_parameters"])
-            else:
+            split_functions = {
+                "create_nested_splits": mf.create_nested_splits,
+                "create_loo_split": mf.create_loo_split,
+                "create_train_validation_test_splits": mf.create_train_validation_test_splits,
+            }
+            if serialized_dict["split_function_called"] not in split_functions:
                 raise ValueError(
                     f"Function {serialized_dict['split_function_called']} does not exist in MatFold.",
                 )
+            # Write the CSVs and summary, but not the split JSON: the source JSON stays untouched.
+            mf._write_split_json = False
+            try:
+                split_functions[serialized_dict["split_function_called"]](
+                    **serialized_dict["split_parameters"]
+                )
+            finally:
+                mf._write_split_json = True
         return mf
 
-    def split_statistics(self, split_type: str) -> dict[str, float]:
+    def split_statistics(self, split_type: str) -> dict[Any, float]:
         """Analyze statistics for splits of `split_type`.
 
         :param split_type: String specifying the splitting type.
-        :return: Dictionary with keys of unique split labels and the corresponding fraction of
-        this key being represented in the entire dataset.
+        :return: Dictionary with keys of unique split labels (of the label's own type, e.g. `int`
+        for `index`), sorted, and the fraction of materials holding each label in the entire dataset.
         """
         _validate_inputs(None, None, None, split_type, None)
         split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
-        statistics = dict.fromkeys((str(key) for key in set(collapse(self.df[split_type]))), 0.0)
-        for uk in statistics.keys():
-            n = 0
-            for s in self.df[split_type]:
-                if split_type in [
-                    "elements",
-                    "periodictablerows",
-                    "periodictablegroups",
-                ]:
-                    for e in s:
-                        if e == uk:
-                            n += 1
-                            break
-                elif s == uk:
-                    n += 1
-            statistics[uk] = n / len(self.df[split_type])
-        return statistics
+        labels = self.df[split_type]
+        if split_type in MULTI_LABEL_SPLIT_TYPES:
+            # Count each label once per material.
+            labels = labels.map(lambda row: list(dict.fromkeys(row))).explode()
+        counts = labels.value_counts()
+        return {label: int(n) / len(self.df) for label, n in sorted(counts.items())}
 
     def create_train_validation_test_splits(
         self,
@@ -606,8 +616,10 @@ class MatFold:
 
         :param split_type_validation: String specifying the splitting type for the validation set.
         :param split_type_test: String specifying the splitting type for the test set.
-        :param train_fraction: Fraction of the dataset to be used for training.
-        :param validation_fraction: Fraction of the dataset to be used for validation.
+        :param train_fraction: Fraction of the dataset to be used for training. If omitted, the rest
+        after the validation and test fractions.
+        :param validation_fraction: Fraction of the dataset to be used for validation. If omitted, the
+        rest after the train and test fractions (0.0 if `train_fraction` is omitted too).
         :param test_fraction: Fraction of the dataset to be used for testing.
         :param fraction_tolerance: Tolerance for the fraction of data in each split.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
@@ -616,6 +628,9 @@ class MatFold:
         :param default_train: List of split labels which are put in the train set by default.
         :param default_validation: List of split labels which are put in the validation set by default.
         :param default_test: List of split labels which are put in the test set by default.
+        A `ValueError` is raised if a label is in more than one of `default_train`, `default_validation`
+        and `default_test`, or if a material kept in train by `keep_n_elements_in_train` holds a
+        `default_validation` or `default_test` label.
         :param n_validation_min: Minimum number of labels in the validation set.
         :param n_test_min: Minimum number of labels in the test set.
         :param write_base_str: Beginning string of generated file names of the written splits.
@@ -628,7 +643,8 @@ class MatFold:
 
         The split depends only on `seed`, the inputs and this call's parameters, not on earlier
         calls; `from_json` on the JSON written here reproduces it (with the same pymatgen and
-        spglib versions, which determine the symmetry labels).
+        spglib versions, which determine the symmetry labels). The JSON is written last, only if
+        the split succeeds.
         """
         if output_dir is None:
             output_dir = os.getcwd()
@@ -658,13 +674,23 @@ class MatFold:
         trainf, valf, testf = _validate_train_validation_test_fractions(
             train_fraction, validation_fraction, test_fraction
         )
+        _check_default_labels_disjoint(
+            default_train=default_train,
+            default_validation=default_validation,
+            default_test=default_test,
+        )
+        _check_kept_hold_no_default_label(
+            self.df, keep_n_elements_in_train, split_type_test, default_test, "default_test"
+        )
+        _check_kept_hold_no_default_label(
+            self.df, keep_n_elements_in_train, split_type_validation, default_validation, "default_validation"
+        )
 
         path = os.path.join(output_dir, write_base_str + 
                             f".{split_type_validation}-val_{split_type_test}-test_{trainf}-{valf}-{testf}.csv")
         frame: FrameType | None = inspect.currentframe()
-        self._save_serialized(
-            frame, str(path).replace(".csv", ".json")
-        )
+        serialized, serialized_text = self._serialize_call(frame)
+        del frame
 
         # One generator for both steps (trainval/test, then train/val) of this call.
         rng = self._rng()
@@ -748,8 +774,9 @@ class MatFold:
             "test_set_labels": test_labels,
         }
 
+        summary_text = json.dumps(summary, indent=4, default=_json_param_default)
         with open(str(path).replace(".csv", ".summary.json"), "w") as summary_file:
-            json.dump(summary, summary_file, indent=4)
+            summary_file.write(summary_text)
 
         train_df = train_df.loc[:, self.cols_to_keep]
         train_df.to_csv(
@@ -770,6 +797,7 @@ class MatFold:
             header=True,
             index=False,
         )
+        self._save_serialized(serialized, serialized_text, str(path).replace(".csv", ".json"))
         return train_df, val_df, test_df
         
     def _create_train_test_splits(
@@ -896,7 +924,7 @@ class MatFold:
             len(train_indices + default_train_indices) == 0
             or len(test_indices + default_test_indices) == 0
         ):
-            raise Exception(
+            raise ValueError(
                 f"Error. Either train (len={len(train_indices + default_train_indices)}) or test "
                 f"(len={len(test_indices + default_test_indices)}) set is empty and split cannot be created.",
             )
@@ -940,12 +968,13 @@ class MatFold:
         splits (index `<j>`), respectively. Additionally, a summary of the created splits is saved as
         `<write_base_str>.<split_type>.summary.k<n_outer_splits>.l<n_inner_splits>.<self.return_frac>.csv`.
         Lastly, a JSON file is saved that stores all relevant class and function variables to recreate the splits
-        utilizing the class function `from_json` and is named `<write_base_str>.<split_type>.json`.
+        utilizing the class function `from_json` and is named `<write_base_str>.<split_type>.json`. It is
+        written last, only if all splits succeed.
 
         :param split_type: String specifying the splitting type.
         :param n_inner_splits: Number of inner splits (for nested k-fold); if set to 0, then `n_inner_splits` is set
-        equal to the number of inner test possiblities (i.e., each inner test set holds one possibility out
-        for all possible options).
+        equal to the number of inner test possiblities of each outer fold (i.e., each inner test set holds one
+        possibility out for all possible options; the summary file name then holds `l0`).
         :param n_outer_splits: Number of outer splits (k-fold); if set to 0, then `n_outer_splits` is set equal to the
         number of test possiblities (i.e., each outer test set holds one possibility out for all possible options).
         :param fraction_upper_limit: If a split possiblity is represented in the dataset with a fraction above
@@ -987,9 +1016,8 @@ class MatFold:
         split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
 
         frame: FrameType | None = inspect.currentframe()
-        self._save_serialized(
-            frame, os.path.join(output_dir, write_base_str + f".{split_type}.json")
-        )
+        serialized, serialized_text = self._serialize_call(frame)
+        del frame
 
         default_train_indices = (
             list(self.df[self.df["nelements"].isin(keep_n_elements_in_train)].index)
@@ -1016,9 +1044,11 @@ class MatFold:
                 f"was higher than {fraction_upper_limit} or "
                 f"lower than {fraction_lower_limit}: {remove_from_test_dict}.",
             )
+        # A label held only by `keep_n_elements_in_train` materials is not a split possibility.
+        remove_from_test_set = set(remove_from_test)
+        split_possibilities = [sp for sp in split_possibilities if sp not in remove_from_test_set]
         add_train_indices = []
-        for r in set(remove_from_test):
-            split_possibilities.remove(r)
+        for r in remove_from_test_set:
             add_train_indices.extend(list(self.df[self.df[split_type] == r].index))
         if split_type in ["elements", "periodictablerows", "periodictablegroups"]:
             default_train_elements = remove_from_test.copy()
@@ -1146,11 +1176,11 @@ class MatFold:
                 for split in outer_train_set
                 if split not in default_train_elements
             ]
-            if n_inner_splits == 0:
-                n_inner_splits = len(inner_split_possibilities)
-            if n_inner_splits > 1:
+            # `n_inner_splits=0`: leave one label out per inner fold, counted for each outer fold.
+            n_inner = len(inner_split_possibilities) if n_inner_splits == 0 else n_inner_splits
+            if n_inner > 1:
                 kf_inner = KFold(
-                    n_splits=n_inner_splits,
+                    n_splits=n_inner,
                     random_state=self.seed,
                     shuffle=True,
                 )
@@ -1158,9 +1188,9 @@ class MatFold:
                 kf_inner = None
 
             if kf_inner is not None and inner_equals_outer_split_strategy:
-                if len(inner_split_possibilities) < n_inner_splits:
+                if len(inner_split_possibilities) < n_inner:
                     raise ValueError(
-                        f"Error: `n_inner_splits`, {n_inner_splits}, is larger than available "
+                        f"Error: `n_inner_splits`, {n_inner}, is larger than available "
                         f"`split_possibilities` of the inner train set, {len(inner_split_possibilities)} "
                         f"for splitting strategy {split_type}, `max_fraction_testset` "
                         f"cutoff of {fraction_upper_limit}, and `n_outer_splits` of {n_outer_splits}.",
@@ -1307,6 +1337,9 @@ class MatFold:
                 f"{self.return_frac}.csv",
             ),
         )
+        self._save_serialized(
+            serialized, serialized_text, os.path.join(output_dir, write_base_str + f".{split_type}.json")
+        )
 
     def create_loo_split(
         self,
@@ -1323,7 +1356,9 @@ class MatFold:
         `<write_base_str>.<split_type>.loo.<loo_label>.<train/test>.csv`. Additionally, a summary of the created split
         is saved as `<write_base_str>.<split_type>.summary.loo.<loo_label>.<self.return_frac>.csv`.
         Lastly, a JSON file is saved that stores all relevant class and function variables to recreate the splits
-        utilizing the class function `from_json` and is named `<write_base_str>.<split_type>.loo.<loo_label>.json`.
+        utilizing the class function `from_json` and is named `<write_base_str>.<split_type>.loo.<loo_label>.json`
+        (written last, only if the split succeeds). A "/" in `loo_label` (e.g. point group `2/m`) becomes "_" in
+        all file names.
 
         :param split_type: String specifying the splitting type.
         :param loo_label: Label specifying which single option is to be left out (i.e., constitute the test set).
@@ -1353,12 +1388,10 @@ class MatFold:
         split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
 
         frame: FrameType | None = inspect.currentframe()
-        self._save_serialized(
-            frame,
-            os.path.join(
-                output_dir, write_base_str + f".{split_type}.loo.{loo_label}.json"
-            ),
-        )
+        serialized, serialized_text = self._serialize_call(frame)
+        del frame
+        # The label in file names, with "/" (e.g. point group `2/m`) replaced.
+        loo_label_path = str(loo_label).replace("/", "_")
 
         default_train_indices = (
             list(self.df[self.df["nelements"].isin(keep_n_elements_in_train)].index)
@@ -1393,14 +1426,14 @@ class MatFold:
         )
 
         if len(train_indices + default_train_indices) == 0 or len(test_indices) == 0:
-            raise Exception(
+            raise ValueError(
                 f"Error. Either train (len={len(train_indices + default_train_indices)}) or test "
                 f"(len={len(test_indices)}) set is empty and split cannot be created.",
             )
 
         path_outer = os.path.join(
             output_dir,
-            write_base_str + f".{split_type}.loo.{loo_label.replace('/', '_')}.csv",
+            write_base_str + f".{split_type}.loo.{loo_label_path}.csv",
         )
         train_df, test_df = _create_and_save_split_dfs(
             self.df,
@@ -1427,28 +1460,42 @@ class MatFold:
             os.path.join(
                 output_dir,
                 write_base_str
-                + f".{split_type}.summary.loo.{loo_label.replace('/', '_')}."
+                + f".{split_type}.summary.loo.{loo_label_path}."
                 f"{self.return_frac}.csv",
             ),
         )
+        self._save_serialized(
+            serialized,
+            serialized_text,
+            os.path.join(output_dir, write_base_str + f".{split_type}.loo.{loo_label_path}.json"),
+        )
         return train_df.loc[:, self.cols_to_keep], test_df.loc[:, self.cols_to_keep]
 
-    def _save_serialized(
-        self, frame: FrameType | None, path_serialized: str | os.PathLike
-    ) -> None:
+    def _serialize_call(self, frame: FrameType | None) -> tuple[dict, str]:
+        """Return the serialized state with the calling split method's parameters, and its JSON text.
+
+        The parameters are deep copies, so later changes to the caller's objects don't reach
+        the JSON. The text is made here, before the split runs, so an unserializable parameter
+        raises before any file is written. Paths become strings and numpy scalars Python numbers.
+        """
         if frame is None:
             raise RuntimeError("Could not get current frame")
         keys, _, _, values = inspect.getargvalues(frame)
-        function_name = frame.f_code.co_name
-        create_splits_serialized: dict = {}
-        for key in keys:
-            if key != "self":
-                create_splits_serialized[key] = values[key]
-        self.serialized["split_function_called"] = function_name
-        self.serialized["split_parameters"] = create_splits_serialized
+        serialized = dict(self.serialized)
+        serialized["split_function_called"] = frame.f_code.co_name
+        serialized["split_parameters"] = {
+            key: copy.deepcopy(values[key]) for key in keys if key != "self"
+        }
+        return serialized, json.dumps(serialized, indent=4, default=_json_param_default)
 
-        with open(path_serialized, "w") as f:
-            json.dump(self.serialized, f, indent=4)
+    def _save_serialized(
+        self, serialized: dict, serialized_text: str, path_serialized: str | os.PathLike
+    ) -> None:
+        """Record a successful split call and write its JSON (unless `from_json` is regenerating it)."""
+        self.serialized = serialized
+        if self._write_split_json:
+            with open(path_serialized, "w") as f:
+                f.write(serialized_text)
 
 def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) -> None:
     """Warn if the JSON cannot reproduce its splits exactly with the installed versions.
@@ -1614,6 +1661,56 @@ def _select_test_labels(
     )
 
 
+def _check_default_labels_disjoint(**default_label_lists: list) -> None:
+    """Raise a `ValueError` if a label is in more than one of the given `default_*` lists.
+
+    :param default_label_lists: The `default_train`, `default_validation` and `default_test`
+    lists, by parameter name.
+    :raises ValueError: If two of the lists share a label.
+    """
+    names = list(default_label_lists)
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            common = set(default_label_lists[first]) & set(default_label_lists[second])
+            if common:
+                raise ValueError(
+                    f"Error. Labels {sorted(common, key=str)} are in both `{first}` and `{second}`; "
+                    "a label can be put in only one set by default."
+                )
+
+
+def _check_kept_hold_no_default_label(
+    df: pd.DataFrame,
+    keep_n_elements_in_train: list[int],
+    split_type: str,
+    default_labels: list,
+    parameter_name: str,
+) -> None:
+    """Raise a `ValueError` if a material kept in train holds one of `default_labels`.
+
+    :param df: DataFrame containing the dataset.
+    :param keep_n_elements_in_train: Element counts whose materials are kept in train.
+    :param split_type: Split type of `default_labels`.
+    :param default_labels: The `default_validation` or `default_test` labels.
+    :param parameter_name: Name of the parameter holding `default_labels`, for the message.
+    :raises ValueError: If a kept material holds one of `default_labels`.
+    """
+    if not keep_n_elements_in_train or not default_labels:
+        return
+    clash = df["nelements"].isin(keep_n_elements_in_train) & _has_any_label(df, split_type, default_labels)
+    if clash.any():
+        label_set = set(default_labels)
+        rows = df.loc[clash, split_type]
+        held = {label for row in rows for label in (row if split_type in MULTI_LABEL_SPLIT_TYPES else [row])
+                if label in label_set}
+        raise ValueError(
+            f"Error. {int(clash.sum())} materials kept in train by `keep_n_elements_in_train` hold "
+            f"`{parameter_name}` labels {sorted(held, key=str)}, so they would be in train and "
+            f"{parameter_name.removeprefix('default_')} at once. Remove those labels from `{parameter_name}` "
+            "or change `keep_n_elements_in_train`."
+        )
+
+
 def _has_any_label(df: pd.DataFrame, split_type: str, labels: list) -> pd.Series:
     """Return a boolean Series: whether each row of `df` holds any of `labels` (of `split_type`)."""
     label_set = set(labels)
@@ -1759,9 +1856,8 @@ def _get_train_test_indices(
         default_train_indices = []
     if default_test_indices is None:
         default_test_indices = []
-    assert len(set(test_set) & set(train_set)) == 0, (
-            "Error. The train and test sets have overlapping split labels."
-        )
+    if set(test_set) & set(train_set):
+        raise ValueError("Error. The train and test sets have overlapping split labels.")
     train_indices = _get_split_set_indices(
         df,
         train_set,
@@ -1776,9 +1872,8 @@ def _get_train_test_indices(
         split_type,
         all_must_be_in_split_set=False,
     )
-    assert len(set(train_indices) & set(test_indices)) == 0, (
-            "Error. The train and test sets have overlapping indices."
-        )
+    if set(train_indices) & set(test_indices):
+        raise ValueError("Error. The train and test sets have overlapping indices.")
     return train_indices, test_indices
 
 

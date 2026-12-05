@@ -9,7 +9,7 @@ import pytest
 
 from MatFold import MatFold
 from MatFold.utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validate_train_validation_test_fractions, \
-    _validate_inputs, _check_split_indices_passed, collapse, VALID_SPLIT_TYPES
+    _validate_inputs, _check_split_indices_passed, VALID_SPLIT_TYPES
 
 TEST_DIR = "test/"
 
@@ -33,12 +33,6 @@ def load_sgnum_test_data():
         cifs = json.load(fp)
     data = pd.read_csv(TEST_DIR + "test_sgnum.csv", header=0)
     return cifs, data
-
-def test_collapse():
-    """Test the collapse function by checking if it flattens a nested list correctly."""
-    nested_list = [[1, 2], [3, 4], [5]]
-    flattened_list = collapse(nested_list)
-    assert list(flattened_list) == [1, 2, 3, 4, 5]
 
 def test_validate_inputs(load_sgnum_test_data):
     """Test the _validate_inputs function by checking if it raises ValueError for invalid inputs."""
@@ -82,8 +76,10 @@ def test_validate_train_validation_test_fractions():
         _validate_train_validation_test_fractions(0.5, 0.5, None)
     with pytest.raises(ValueError):
         _validate_train_validation_test_fractions(0.5, 0.3, 0.19)
-    with pytest.raises(AssertionError):
-        _validate_train_validation_test_fractions(None, 0.5, 0.1)
+    # Train omitted: the rest after validation and test.
+    assert _validate_train_validation_test_fractions(None, 0.5, 0.1) == pytest.approx((0.4, 0.5, 0.1))
+    with pytest.raises(ValueError):
+        _validate_train_validation_test_fractions(None, 0.5, 0.5)
     for fraction in [0.0, 1.0, -0.5, 1.5, 0.5]:
         with pytest.raises(ValueError):
             _validate_train_validation_test_fractions(fraction, fraction, fraction)

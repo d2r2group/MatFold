@@ -3,19 +3,26 @@
 This module contains tests for the core functionality of MatFold, including:
 - CIF file conversion
 - Split statistics calculation
-- Cross-validation split creation
+- Cross-validation split creation (train/validation/test and nested)
 - Leave-one-out split creation
+- Split JSONs, `from_json` and reproducibility
 """
 
 import json
 import os
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from MatFold import MatFold, cifs_to_dict
 
 TEST_DIR = "test/"
+TVT = {"train_fraction": 0.6, "validation_fraction": 0.2, "test_fraction": 0.2}
+LABEL_COLUMNS = [
+    "structureid", "composition", "chemsys", "sgnum", "pointgroup", "crystalsys",
+    "elements", "nelements", "periodictablerows", "periodictablegroups",
+]
 
 # Check if output directory exists and delete it
 OUTPUT_DIR = TEST_DIR + "output/"
@@ -45,6 +52,14 @@ def load_test_data():
     return cifs, pd.read_csv(TEST_DIR + "test.csv", header=None)
 
 
+@pytest.fixture(scope="module")
+def mf():
+    """A `MatFold` instance on the test data that keeps the split label columns."""
+    with open(TEST_DIR + "test.json") as fp:
+        cifs = json.load(fp)
+    return MatFold(pd.read_csv(TEST_DIR + "test.csv", header=None), cifs, keep_splitlabel_cols=True)
+
+
 def test_statistics(load_test_data):
     """Test the split_statistics method by verifying the statistics sum to 1.0 and have the expected number of crystal systems."""
     cifs, data = load_test_data
@@ -64,6 +79,25 @@ def test_split_synonyms(load_test_data):
     assert len(stats.keys()) == 7
     with pytest.raises(ValueError):
         stats = mfc.split_statistics("non_existent_split")
+
+
+def test_split_statistics_keeps_label_type(mf):
+    """`split_statistics` counts `index` labels under their int keys."""
+    stats = mf.split_statistics("index")
+    assert set(stats) == set(mf.df.index)
+    assert all(v == pytest.approx(1 / len(mf.df)) for v in stats.values())
+
+
+@pytest.mark.parametrize("split_type", ["crystalsys", "elements", "periodictablegroups"])
+def test_split_statistics_counts_materials(mf, split_type):
+    """`split_statistics` gives each label's fraction of materials, as a brute-force count does."""
+    expected = {}
+    for row in mf.df[split_type]:
+        for label in set(row) if isinstance(row, list) else {row}:
+            expected[label] = expected.get(label, 0) + 1 / len(mf.df)
+    stats = mf.split_statistics(split_type)
+    assert list(stats) == sorted(expected)
+    assert stats == pytest.approx(expected)
 
 def test_train_test_splits_index(load_test_data):
     """Test the create_train_test_splits method by creating splits with specific parameters."""
@@ -169,6 +203,16 @@ def test_train_validation_test_splits_noval(load_test_data):
     )
 
 
+def test_validation_fraction_without_train_fraction(mf, tmp_path):
+    """Train is the rest when only validation and test fractions are given."""
+    mf.create_train_validation_test_splits(
+        "index", "index", validation_fraction=0.1, test_fraction=0.2, output_dir=tmp_path
+    )
+    (summary_path,) = tmp_path.glob("*.summary.json")
+    summary = json.loads(summary_path.read_text())
+    assert summary["create_train_validation_test_splits"]["train_fraction"] == pytest.approx(0.7)
+
+
 def test_create_nested_splits(load_test_data):
     """Test the create_nested_splits method by creating splits with specific parameters."""
     cifs, data = load_test_data
@@ -185,6 +229,56 @@ def test_create_nested_splits(load_test_data):
     )
 
 
+def test_nested_n_inner_splits_zero_is_leave_one_out_per_fold(mf, tmp_path):
+    """`n_inner_splits=0` holds out one label per inner fold, in every outer fold.
+
+    crystalsys has 7 labels; 3 outer folds leave 4, 5 and 5 inner labels, so a fold count
+    carried over from fold k0 (4) would put two labels in one inner test set.
+    """
+    mf.create_nested_splits("crystalsys", n_outer_splits=3, n_inner_splits=0, output_dir=tmp_path)
+    for i in range(3):
+        outer_train = pd.read_csv(tmp_path / f"mf.crystalsys.k{i}_outer.train.csv")
+        inner_tests = sorted(tmp_path.glob(f"mf.crystalsys.k{i}_outer.l*_inner.test.csv"))
+        assert len(inner_tests) == outer_train["crystalsys"].nunique()
+        for path in inner_tests:
+            assert pd.read_csv(path)["crystalsys"].nunique() == 1
+    assert (tmp_path / "mf.crystalsys.summary.k3.l0.1.0.csv").exists()
+
+
+def test_nested_random_inner_strategy(mf, tmp_path):
+    """`inner_equals_outer_split_strategy=False` splits each outer train set at random."""
+    mf.create_nested_splits(
+        "crystalsys", n_outer_splits=3, n_inner_splits=2,
+        inner_equals_outer_split_strategy=False, output_dir=tmp_path,
+    )
+    for i in range(3):
+        outer_train = pd.read_csv(tmp_path / f"mf.crystalsys.k{i}_outer.train.csv").iloc[:, 0]
+        for j in range(2):
+            inner = [
+                pd.read_csv(tmp_path / f"mf.crystalsys.k{i}_outer.l{j}_inner.{part}.csv").iloc[:, 0]
+                for part in ("train", "test")
+            ]
+            assert len(inner[1]) > 0
+            assert sorted(pd.concat(inner)) == sorted(outer_train)
+
+
+def test_nested_keep_n_elements_with_fraction_limit(mf, tmp_path):
+    """A fraction limit dropping labels held only by kept materials does not raise."""
+    mf.create_nested_splits(
+        "chemsys", n_outer_splits=3, n_inner_splits=2, keep_n_elements_in_train=2,
+        fraction_lower_limit=0.01, output_dir=tmp_path,
+    )
+    assert (tmp_path / "mf.chemsys.json").exists()
+
+
+def test_nested_index_split_with_lower_limit(mf, tmp_path):
+    """A nested `index` split with a lower limit below every row's fraction runs."""
+    mf.create_nested_splits(
+        "index", n_outer_splits=2, n_inner_splits=2, fraction_lower_limit=1e-5, output_dir=tmp_path
+    )
+    assert (tmp_path / "mf.index.json").exists()
+
+
 def test_create_loo_split(load_test_data):
     """Test the create_loo_split method by creating a leave-one-out split for the 'Fe' element."""
     cifs, data = load_test_data
@@ -198,7 +292,33 @@ def test_create_loo_split(load_test_data):
     )
 
 
-# --- Reproducibility (plan step 1) ---
+def test_loo_label_with_slash(load_test_data, tmp_path):
+    """A LOO label holding "/" (point group 2/m) is written under "2_m" and reproduced."""
+    cifs, data = load_test_data
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    MatFold(data, cifs).create_loo_split("pointgroup", "2/m", output_dir=first)
+    assert set(_split_files(first, "")) == {
+        "mf.pointgroup.loo.2_m.json",
+        "mf.pointgroup.loo.2_m.train.csv",
+        "mf.pointgroup.loo.2_m.test.csv",
+        "mf.pointgroup.summary.loo.2_m.1.0.csv",
+    }
+    MatFold.from_json(data, cifs, first / "mf.pointgroup.loo.2_m.json", output_dir=second)
+    assert _split_files(first, ".csv") == _split_files(second, ".csv")
+
+
+def test_loo_integer_index_label(mf, tmp_path):
+    """`create_loo_split("index", <int>)` holds out that one row."""
+    label = int(mf.df.index[7])
+    train_df, test_df = mf.create_loo_split("index", label, output_dir=tmp_path)
+    assert list(test_df.index) == [label]
+    assert len(train_df) == len(mf.df) - 1
+    assert (tmp_path / f"mf.index.loo.{label}.json").exists()
+
+
+# --- Reproducibility ---
 
 REPRO_SPLITS = [
     {"split_type_validation": "index", "split_type_test": "chemsys"},
@@ -224,6 +344,11 @@ def _split_files(out_dir, suffix):
         for name in sorted(os.listdir(out_dir))
         if name.endswith(suffix)
     }
+
+
+def _split_jsons(out_dir):
+    """Return the split JSONs (not the summaries) in `out_dir`."""
+    return [p for p in sorted(out_dir.glob("*.json")) if not p.name.endswith(".summary.json")]
 
 
 def _raising_split(mf, out_dir):
@@ -262,6 +387,82 @@ def test_raising_call_does_not_change_later_split(load_test_data, tmp_path):
     _raising_split(mf, after_raise)
     _repro_split(mf, after_raise, REPRO_SPLITS[0])
     assert _split_files(clean, ".csv") == _split_files(after_raise, ".csv")
+
+
+def test_raising_calls_write_no_json(mf, tmp_path):
+    """A split call that raises writes no JSON and leaves `serialized` unchanged."""
+    before = json.dumps(mf.serialized, sort_keys=True, default=str)
+    with pytest.raises(ValueError):
+        mf.create_train_validation_test_splits(
+            "index", "crystalsys", **TVT, n_test_min=1000, output_dir=tmp_path
+        )
+    with pytest.raises(ValueError):
+        mf.create_nested_splits("crystalsys", n_outer_splits=50, output_dir=tmp_path)
+    with pytest.raises(ValueError):
+        mf.create_loo_split("elements", "Xx", output_dir=tmp_path)
+    assert _split_jsons(tmp_path) == []
+    assert json.dumps(mf.serialized, sort_keys=True, default=str) == before
+
+
+def test_raising_call_keeps_earlier_json(load_test_data, tmp_path):
+    """A raising call with the same file name leaves the JSON of an earlier successful split."""
+    cifs, data = load_test_data
+    mf = MatFold(data, cifs)
+    mf.create_train_validation_test_splits("index", "crystalsys", **TVT, output_dir=tmp_path)
+    (json_path,) = _split_jsons(tmp_path)
+    written = json_path.read_bytes()
+    with pytest.raises(ValueError):
+        mf.create_train_validation_test_splits(
+            "index", "crystalsys", **TVT, n_test_min=1000, output_dir=tmp_path
+        )
+    assert json_path.read_bytes() == written
+    assert mf.serialized["split_parameters"]["n_test_min"] == 1
+
+
+def test_path_and_numpy_parameters_serialize(load_test_data, tmp_path):
+    """A `Path` output dir and numpy integers give a valid JSON that reproduces the split."""
+    cifs, data = load_test_data
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    mf = MatFold(data, cifs, seed=np.int64(1))
+    mf.create_train_validation_test_splits(
+        "index", "crystalsys", **TVT, n_test_min=np.int64(2), output_dir=first
+    )
+    (json_path,) = _split_jsons(first)
+    serialized = json.loads(json_path.read_text())
+    assert serialized["__init__"]["seed"] == 1
+    assert serialized["split_parameters"]["n_test_min"] == 2
+    assert serialized["split_parameters"]["output_dir"] == str(first)
+    MatFold.from_json(data, cifs, json_path, output_dir=second)
+    assert _split_files(first, ".csv") == _split_files(second, ".csv")
+
+
+def test_unserializable_parameter_raises_before_writing(mf, tmp_path):
+    """A parameter JSON cannot hold raises before any file is written (no truncated JSON)."""
+    with pytest.raises(TypeError):
+        mf.create_train_validation_test_splits(
+            "index", "crystalsys", **TVT, default_train=[object()], output_dir=tmp_path
+        )
+    assert _split_files(tmp_path, "") == {}
+
+
+def test_cols_to_keep_not_mutated_nor_duplicated(load_test_data, tmp_path):
+    """`keep_splitlabel_cols` copies `cols_to_keep`; `from_json` gives no duplicate columns."""
+    cifs, data = load_test_data
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    cols_to_keep = [0, 1, "elements"]
+    mf = MatFold(data, cifs, cols_to_keep=cols_to_keep, keep_splitlabel_cols=True)
+    assert cols_to_keep == [0, 1, "elements"]
+    assert mf.cols_to_keep == [0, 1, "elements", *(c for c in LABEL_COLUMNS if c != "elements")]
+    mf.create_train_validation_test_splits("index", "crystalsys", **TVT, output_dir=first)
+    (json_path,) = _split_jsons(first)
+    assert json.loads(json_path.read_text())["__init__"]["cols_to_keep"] == [0, 1, "elements"]
+    mf_json = MatFold.from_json(data, cifs, json_path, output_dir=second)
+    assert mf_json.cols_to_keep == mf.cols_to_keep
+    assert _split_files(first, ".csv") == _split_files(second, ".csv")
 
 
 def test_global_rng_draws_do_not_change_splits(load_test_data, tmp_path):
@@ -396,7 +597,29 @@ def test_from_json_no_checksum_warning_when_not_enforced(load_test_data, tmp_pat
     assert not [m for m in messages if "data_checksums" in m]
 
 
-# --- End-to-end regression (plan step 6b) ---
+def test_from_json_does_not_rewrite_source_json(load_test_data, tmp_path):
+    """`from_json` regenerates into the JSON's own directory without changing the JSON."""
+    cifs, data = load_test_data
+    MatFold(data, cifs).create_train_validation_test_splits(
+        "index", "crystalsys", **TVT, output_dir=tmp_path
+    )
+    (json_path,) = _split_jsons(tmp_path)
+    serialized = json.loads(json_path.read_text())
+    serialized["pymatgen"] = "0.0.1"
+    json_path.write_text(json.dumps(serialized, indent=4))
+    written = json_path.read_bytes()
+    csvs = _split_files(tmp_path, ".csv")
+    for enforce_checksums in (True, False):
+        with pytest.warns(UserWarning, match="pymatgen 0.0.1"):
+            mf = MatFold.from_json(data, cifs, json_path, enforce_checksums=enforce_checksums)
+        assert json_path.read_bytes() == written
+    assert _split_files(tmp_path, ".csv") == csvs
+    # The instance writes JSONs again for its own later splits.
+    mf.create_loo_split("elements", "Fe", output_dir=tmp_path)
+    assert (tmp_path / "mf.elements.loo.Fe.json").exists()
+
+
+# --- End-to-end regression ---
 
 E2E_TVT_SPLITS = [
     ("index", "index", {}),
@@ -413,7 +636,7 @@ ELEMENT_SPLIT_TYPES = ("elements", "periodictablerows", "periodictablegroups")
 
 
 def _e2e_leaks(mf, split_type, keep_n, train_df, held_out_df_labels):
-    """Return the index of each row of `train_df` holding a held-out label, apart from `keep_n` materials (D3)."""
+    """Return the index of each row of `train_df` holding a held-out label, apart from `keep_n` materials."""
     keep_n = [keep_n] if isinstance(keep_n, int) else keep_n or []
     rows = mf.df.loc[train_df.index]
     return [
@@ -424,7 +647,7 @@ def _e2e_leaks(mf, split_type, keep_n, train_df, held_out_df_labels):
 
 
 def _e2e_tvt(mf, out_dir, split_type_validation, split_type_test, kwargs):
-    """Make one train/validation/test split and return its leak problems (D3 exception applied)."""
+    """Make one train/validation/test split and return its leak problems (materials kept by `keep_n` excepted)."""
     fractions = {"train_fraction": 0.6, "validation_fraction": 0.2, "test_fraction": 0.2}
     fractions.update(kwargs)
     train_df, val_df, _ = mf.create_train_validation_test_splits(
@@ -475,15 +698,15 @@ def test_end_to_end_regression(load_test_data, tmp_path):
     Every check is collected first, so a failure lists all broken splits.
     """
     cifs, data = load_test_data
-    first, second, raised = tmp_path / "first", tmp_path / "second", tmp_path / "raised"
-    for d in (first, second, raised):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for d in (first, second):
         d.mkdir()
     problems = []
 
     mf = MatFold(data, cifs)
     for i, (split_type_validation, split_type_test, kwargs) in enumerate(E2E_TVT_SPLITS):
         if i == 2:
-            _raising_split(mf, raised)  # its JSON is written before it raises; keep it apart
+            _raising_split(mf, first)  # writes no JSON, so `from_json` below skips it
         problems += _e2e_tvt(mf, first, split_type_validation, split_type_test, kwargs)
     mf.create_nested_splits(
         "crystalsys", n_outer_splits=3, n_inner_splits=2, keep_n_elements_in_train=2,

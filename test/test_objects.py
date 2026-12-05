@@ -1,4 +1,4 @@
-"""Tests for object passthrough (plan step 3).
+"""Tests for object passthrough.
 
 pymatgen `Structure`s, ASE `Atoms` and numpy arrays in `df` columns and as `bulk_dict` values:
 the data checksum, the value forms `bulk_dict` accepts, and the objects in the returned

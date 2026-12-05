@@ -63,8 +63,8 @@ def test_sgnum_split_indices(load_sgnum_test_data):
     strain, stest = _get_train_test_indices(mfc.df, ["P-62m", "P6_3/mmc", "I4/mmm", "Immm"], ["P6/mmm", "P-1"], [12], [11], "sgnum")
     assert strain == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert stest == [13, 14, 15, 16, 17, 18]
-    # Check AssertionError for case where train and test sets are overlapping
-    with pytest.raises(AssertionError):
+    # Check ValueError for case where train and test sets are overlapping
+    with pytest.raises(ValueError, match="overlapping split labels"):
         _get_train_test_indices(mfc.df, ["P-62m", "P6_3/mmc", "I4/mmm", "Immm"], ["P6/mmm", "Immm"], [], [], "sgnum")
 
 def test_elements_split_indices(load_elements_test_data):
@@ -91,6 +91,6 @@ def test_elements_split_indices(load_elements_test_data):
     strain, stest = _get_train_test_indices(mfc.df, ["Hg", "Li", "Pt", "Sc", "Sn", "Yb"], ["Zn", "Cd"], [22, 23, 24], [0, 1, 2, 3, 25], "elements")
     assert strain == [4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18]
     assert stest == [7, 8, 9, 10, 19, 20, 21]
-    # Check AssertionError for case where train and test sets are overlapping
-    with pytest.raises(AssertionError):
+    # Check ValueError for case where train and test sets are overlapping
+    with pytest.raises(ValueError, match="overlapping split labels"):
         _get_train_test_indices(mfc.df, ["Hg", "Li", "Pt", "Sc", "Sn", "Zn"], ["Zn", "Cd"], [], [], "elements")

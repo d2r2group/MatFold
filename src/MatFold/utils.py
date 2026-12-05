@@ -1,7 +1,7 @@
 """Utility functions for MatFold class that verify input parameters and split indices.
 
-Further contains a minimal reproduction of the `KFold` class from scikit-learn and 
-`collapse` from more-itertools to remove package dependency.
+Further contains a minimal reproduction of the `KFold` class from scikit-learn to remove
+the package dependency.
 
 BSD 3-Clause License
 
@@ -14,8 +14,6 @@ import numbers
 import collections
 import os
 import warnings
-from collections import deque
-from itertools import repeat
 
 import numpy as np
 import pandas as pd
@@ -249,66 +247,6 @@ class KFold:
             yield indices[start:stop]
             current = stop
 
-# Taken from more-itertools v10.7.0
-def collapse(iterable, base_type=None, levels=None):
-    """Flatten an iterable with multiple levels of nesting (e.g., a list of
-    lists of tuples) into non-iterable types.
-
-        >>> iterable = [(1, 2), ([3, 4], [[5], [6]])]
-        >>> list(collapse(iterable))
-        [1, 2, 3, 4, 5, 6]
-
-    Binary and text strings are not considered iterable and
-    will not be collapsed.
-
-    To avoid collapsing other types, specify *base_type*:
-
-        >>> iterable = ['ab', ('cd', 'ef'), ['gh', 'ij']]
-        >>> list(collapse(iterable, base_type=tuple))
-        ['ab', ('cd', 'ef'), 'gh', 'ij']
-
-    Specify *levels* to stop flattening after a certain level:
-
-    >>> iterable = [('a', ['b']), ('c', ['d'])]
-    >>> list(collapse(iterable))  # Fully flattened
-    ['a', 'b', 'c', 'd']
-    >>> list(collapse(iterable, levels=1))  # Only one level flattened
-    ['a', ['b'], 'c', ['d']]
-
-    """
-    stack = deque()
-    # Add our first node group, treat the iterable as a single node
-    stack.appendleft((0, repeat(iterable, 1)))
-
-    while stack:
-        node_group = stack.popleft()
-        level, nodes = node_group
-
-        # Check if beyond max level
-        if levels is not None and level > levels:
-            yield from nodes
-            continue
-
-        for node in nodes:
-            # Check if done iterating
-            if isinstance(node, (str, bytes)) or (
-                (base_type is not None) and isinstance(node, base_type)
-            ):
-                yield node
-            # Otherwise try to create child nodes
-            else:
-                try:
-                    tree = iter(node)
-                except TypeError:
-                    yield node
-                else:
-                    # Save our current location
-                    stack.appendleft(node_group)
-                    # Append the new child node
-                    stack.appendleft((level + 1, tree))
-                    # Break to process child node
-                    break
-
 def _check_split_dfs(
     df: pd.DataFrame,
     df_list: list[pd.DataFrame],
@@ -376,8 +314,9 @@ def _create_and_save_split_dfs(
     :return: Tuple of train and test dataframes. Note that the returned dataframes will contain all columns regardless 
     of `cols_to_keep` (unlike the saved files which only contain the `cols_to_keep` columns).
     """
-    train_df = df.loc[sorted(train_indices + default_train_indices), :].copy()
-    test_df = df.loc[sorted(test_indices + default_test_indices), :].copy()
+    # `list(...)`: the indices may be numpy arrays, for which `+` would add elementwise.
+    train_df = df.loc[sorted(list(train_indices) + list(default_train_indices)), :].copy()
+    test_df = df.loc[sorted(list(test_indices) + list(default_test_indices)), :].copy()
     if path is not None:
         train_df.loc[:, cols_to_keep].to_csv(
             str(path).replace(".csv", ".train.csv"),
@@ -398,10 +337,14 @@ def _validate_train_validation_test_fractions(
 ) -> tuple[float, float, float]:
     """Validate train and test fractions and complete them.
 
+    `test_fraction` is required. If `validation_fraction` is omitted, it is the rest after train
+    and test (0.0 if train is omitted too); if only `train_fraction` is omitted, it is the rest
+    after validation and test.
+
     :param train_fraction: Fraction of data for training.
     :param validation_fraction: Fraction of data for validation.
     :param test_fraction: Fraction of data for testing.
-    :return: Tuple of validated/completed train and test fractions.
+    :return: Tuple of validated/completed train, validation and test fractions.
     """
     if test_fraction is None:
         raise ValueError(
@@ -410,9 +353,10 @@ def _validate_train_validation_test_fractions(
     if validation_fraction is None and train_fraction is None:
         validation_fraction = 0.0
         train_fraction = 1.0 - test_fraction - validation_fraction
-    elif validation_fraction is None and train_fraction is not None:
+    elif validation_fraction is None:
         validation_fraction = 1.0 - test_fraction - train_fraction
-    assert train_fraction is not None and validation_fraction is not None and test_fraction is not None
+    elif train_fraction is None:
+        train_fraction = 1.0 - test_fraction - validation_fraction
     if (
         train_fraction <= 0.0
         or train_fraction >= 1.0

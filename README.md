@@ -90,7 +90,7 @@ There are several optional variables that the user can specify (full list in the
 Most, notably the number of inner and outer splits for nested folding are specified in 
 `n_inner_splits` and `n_outer_splits`, respectively. If either of these two value is set to 0, 
 then `MatFold` will set them equal to the number of possible split label option (*i.e.*, this corresponds 
-to leave-one-out cross-validation).
+to leave-one-out cross-validation); for `n_inner_splits`, this number is taken anew for each outer fold.
 
 The user can also create a single leave-one-out split (rather than all possible splits) by utilizing the class 
 function `create_loo_split` while specifying a single label that is to be held out in `loo_label` for 
@@ -117,6 +117,8 @@ Every material holding a held-out label goes to that set, so no train or validat
 - `keep_n_elements_in_train` takes precedence over held-out labels: the materials it keeps in train may contain a
   test or validation label (for example, `keep_n_elements_in_train=2` keeps every binary in train, including
   binaries with a held-out element). The same applies in `create_nested_splits` and `create_loo_split`.
+  This covers the labels the fill chooses, not `default_validation` and `default_test`: a kept material holding
+  one of those raises a `ValueError`.
 
 Besides the CSV files, the function writes a `.summary.json` file. Its fields `split_method_trainval_test` and
 `split_method_train_val` record how the labels were chosen (`"greedy"` or `"search"`), and
@@ -126,6 +128,9 @@ Besides the CSV files, the function writes a `.summary.json` file. Its fields `s
 ### Reproducibility
 
 Every split function writes a JSON file from which the class function `from_json` regenerates the same split.
+The JSON is written last, only if the split succeeds, so a call that raises leaves no JSON behind (nor replaces
+the JSON of an earlier split of the same name). `from_json` writes the split CSVs and summary but never the JSON,
+so the file it reads stays unchanged.
 A split depends only on `seed`, the data and the parameters of that call, not on splits made earlier on the
 same `MatFold` instance. `MatFold` neither seeds nor uses the global `random` and `np.random` streams.
 
@@ -288,7 +293,8 @@ an identifier of a derivative structure). All other columns are optional and may
 values (a pymatgen `Structure`, an ASE `Atoms` or a `Structure.as_dict()` dictionary; it need not be the
 form used to write the JSON, since only the keys are checksummed).
 - `json_file`: Location of JSON file that is created when MatFold is used to generate splits.
-- `create_splits`: Whether to create splits with the same json settings
+- `create_splits`: Whether to create splits with the same json settings. The split CSVs and summary are
+written; the split JSON is not, so `json_file` is never overwritten.
 - `enforce_checksums`: If `True`, checksums of the provided `df` and `bulk_dict` are compared to the 
 checksums stored in the json_file. If they do not match, a error is raised. If the json_file holds no 
 checksums, a warning is issued instead. If `False`, nothing is checked and no checksum warning is issued.
@@ -307,7 +313,7 @@ MatFold class instance
 ### split\_statistics
 
 ```python
-def split_statistics(split_type: str) -> dict[str, float]
+def split_statistics(split_type: str) -> dict[Any, float]
 ```
 
 Analyze statistics for splits of `split_type`.
@@ -318,8 +324,8 @@ Analyze statistics for splits of `split_type`.
 
 **Returns**:
 
-Dictionary with keys of unique split labels and the corresponding fraction of this key being 
-represented in the entire dataset.
+Dictionary with keys of unique split labels (of the label's own type, *e.g.* `int` for `index`), sorted, and
+the fraction of materials holding each label in the entire dataset.
 
 ### create\_train\_validation\_test\_splits
 
@@ -353,8 +359,10 @@ together with a `.summary.json` and a `.json` file (for `from_json`) of the same
 **Arguments**:
 - `split_type_validation`: String specifying the splitting type for the validation set.
 - `split_type_test`: String specifying the splitting type for the test set.
-- `train_fraction`: Fraction of the dataset to be used for training.
-- `validation_fraction`: Fraction of the dataset to be used for validation.
+- `train_fraction`: Fraction of the dataset to be used for training. If omitted, the rest after the validation
+and test fractions.
+- `validation_fraction`: Fraction of the dataset to be used for validation. If omitted, the rest after the
+train and test fractions (0.0 if `train_fraction` is omitted too).
 - `test_fraction`: Fraction of the dataset to be used for testing.
 - `fraction_tolerance`: Tolerance for the fraction of data in each split.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
@@ -362,7 +370,9 @@ in the train set by default. For example, '2' will keep all binaries in the trai
 holding a test or validation label.
 - `default_train`: List of split labels which are put in the train set by default.
 - `default_validation`: List of split labels which are put in the validation set by default.
-- `default_test`: List of split labels which are put in the test set by default.
+- `default_test`: List of split labels which are put in the test set by default. A `ValueError` is raised if a
+label is in more than one of `default_train`, `default_validation` and `default_test`, or if a material kept in
+train by `keep_n_elements_in_train` holds a `default_validation` or `default_test` label.
 - `n_validation_min`: Minimum number of labels in the validation set.
 - `n_test_min`: Minimum number of labels in the test set.
 - `write_base_str`: Beginning string of generated file names of the written splits.
@@ -407,8 +417,8 @@ utilizing the class function `from_json` and is named `<write_base_str>.<split_t
 
 - `split_type`: String specifying the splitting type.
 - `n_inner_splits`: Number of inner splits (for nested k-fold); if set to 0, then `n_inner_splits` is set
-equal to the number of inner test possiblities (i.e., each inner test set holds one possibility out
-for all possible options)
+equal to the number of inner test possiblities of each outer fold (i.e., each inner test set holds one
+possibility out for all possible options; the summary file name then holds `l0`)
 - `n_outer_splits`: Number of outer splits (k-fold); if set to 0, then `n_outer_splits` is set equal to the
 number of test possiblities (i.e., each outer test set holds one possibility out for all possible options)
 - `fraction_upper_limit`: If a split possiblity is represented in the dataset with a fraction above
@@ -449,6 +459,7 @@ The splits are saved in `output_dir` as csv files named `<write_base_str>.<split
 Additionally, a summary of the created split is saved as `<write_base_str>.<split_type>.summary.loo.<loo_label>.<self.return_frac>.csv`.
 Lastly, a JSON file is saved that stores all relevant class and function variables to recreate the splits
 utilizing the class function `from_json` and is named `<write_base_str>.<split_type>.loo.<loo_label>.json`.
+A "/" in `loo_label` (*e.g.* point group `2/m`) becomes "_" in all file names.
 
 **Arguments**:
 
