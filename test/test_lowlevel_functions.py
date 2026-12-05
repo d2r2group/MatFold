@@ -72,7 +72,7 @@ def test_elements_split_indices(load_elements_test_data):
     cifs, data = load_elements_test_data
     mfc = MatFold(data, cifs, return_frac=1, keep_splitlabel_cols=False, always_include_n_elements=None)
     sp = _get_unique_split_possibilities(mfc.df, [], "elements")
-    assert sp == sorted(["Cd", "Hg", "Li", "Pt", "Sc", "Sn", "Yb", "Zn"])
+    assert sp == sorted(["Cd", "Hg", "Li", "Pt", "Sc", "Sn", "Yb", "Zn", "Mg", "Ca", "Sr", "Ba", "Ni", "O"])
     si = _get_split_set_indices(mfc.df, ["Hg"], [], "elements")
     assert si == [4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18]
     si = _get_split_set_indices(mfc.df, ["Pt"], [25], "elements")

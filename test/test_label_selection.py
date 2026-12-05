@@ -106,10 +106,10 @@ def test_oxides_no_leak_and_fractions(oxide_data, tmp_path, seed):
 
 @pytest.fixture(scope="module")
 def small_data():
-    """The repository's 26-row element test data set (small enough to search `index` labels)."""
+    """The first 26 rows of the element test data set (few enough to search `index` labels)."""
     with open(TEST_DIR + "test_elements.json") as fp:
         cifs = json.load(fp)
-    return pd.read_csv(TEST_DIR + "test_elements.csv", header=0), cifs
+    return pd.read_csv(TEST_DIR + "test_elements.csv", header=0, nrows=26), cifs
 
 
 # Data set and fractions per split type; the repo data has row2 (O) in every material, so

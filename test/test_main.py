@@ -394,3 +394,117 @@ def test_from_json_no_checksum_warning_when_not_enforced(load_test_data, tmp_pat
         load_test_data, json_path, serialized, enforce_checksums=False
     )
     assert not [m for m in messages if "data_checksums" in m]
+
+
+# --- End-to-end regression (plan step 6b) ---
+
+E2E_TVT_SPLITS = [
+    ("index", "index", {}),
+    ("chemsys", "chemsys", {}),
+    ("sgnum", "sgnum", {}),
+    ("elements", "elements", {"keep_n_elements_in_train": 2}),
+    (
+        "elements",
+        "periodictablerows",
+        {"train_fraction": 0.65, "validation_fraction": 0.2, "test_fraction": 0.15},
+    ),
+]
+ELEMENT_SPLIT_TYPES = ("elements", "periodictablerows", "periodictablegroups")
+
+
+def _e2e_leaks(mf, split_type, keep_n, train_df, held_out_df_labels):
+    """Return the index of each row of `train_df` holding a held-out label, apart from `keep_n` materials (D3)."""
+    keep_n = [keep_n] if isinstance(keep_n, int) else keep_n or []
+    rows = mf.df.loc[train_df.index]
+    return [
+        index
+        for index, row in rows.iterrows()
+        if set(row[split_type]) & set(held_out_df_labels) and row["nelements"] not in keep_n
+    ]
+
+
+def _e2e_tvt(mf, out_dir, split_type_validation, split_type_test, kwargs):
+    """Make one train/validation/test split and return its leak problems (D3 exception applied)."""
+    fractions = {"train_fraction": 0.6, "validation_fraction": 0.2, "test_fraction": 0.2}
+    fractions.update(kwargs)
+    train_df, val_df, _ = mf.create_train_validation_test_splits(
+        split_type_validation, split_type_test, **fractions, output_dir=str(out_dir)
+    )
+    (summary_path,) = [
+        p for p in out_dir.glob("*.summary.json")
+        if p.name.startswith(f"mf.{split_type_validation}-val_{split_type_test}-test_")
+    ]
+    with open(summary_path) as f:
+        summary = json.load(f)
+    keep_n = kwargs.get("keep_n_elements_in_train")
+    problems = []
+    if split_type_test in ELEMENT_SPLIT_TYPES:
+        leaked = _e2e_leaks(
+            mf, split_type_test, keep_n, pd.concat([train_df, val_df]), summary["test_set_labels"]
+        )
+        if leaked:
+            problems.append(f"{out_dir.name}/{summary_path.name}: {len(leaked)} train/val rows hold a test label")
+    if split_type_validation in ELEMENT_SPLIT_TYPES:
+        leaked = _e2e_leaks(
+            mf, split_type_validation, keep_n, train_df, summary["validation_set_labels"]
+        )
+        if leaked:
+            problems.append(f"{out_dir.name}/{summary_path.name}: {len(leaked)} train rows hold a validation label")
+    return problems
+
+
+def _e2e_from_json_problems(data, cifs, first, second):
+    """Rerun every split JSON in `first` with `from_json` into `second`; return the CSV mismatches."""
+    for json_name in _split_files(first, ".json"):
+        if not json_name.endswith(".summary.json"):
+            MatFold.from_json(data, cifs, str(first / json_name), output_dir=str(second))
+    original, rerun = _split_files(first, ".csv"), _split_files(second, ".csv")
+    assert set(original) == set(rerun)
+    return [
+        f"{first.name}/{name} differs after from_json"
+        for name in original
+        if original[name] != rerun[name]
+    ]
+
+
+def test_end_to_end_regression(load_test_data, tmp_path):
+    """One instance makes many splits (and a failing call); each JSON reproduces its CSVs and no split leaks.
+
+    Runs `create_train_validation_test_splits` for single- and multi-label split types, a nested
+    and a leave-one-out split on the repo data, plus an element split on the small element data.
+    Every check is collected first, so a failure lists all broken splits.
+    """
+    cifs, data = load_test_data
+    first, second, raised = tmp_path / "first", tmp_path / "second", tmp_path / "raised"
+    for d in (first, second, raised):
+        d.mkdir()
+    problems = []
+
+    mf = MatFold(data, cifs)
+    for i, (split_type_validation, split_type_test, kwargs) in enumerate(E2E_TVT_SPLITS):
+        if i == 2:
+            _raising_split(mf, raised)  # its JSON is written before it raises; keep it apart
+        problems += _e2e_tvt(mf, first, split_type_validation, split_type_test, kwargs)
+    mf.create_nested_splits(
+        "crystalsys", n_outer_splits=3, n_inner_splits=2, keep_n_elements_in_train=2,
+        output_dir=str(first),
+    )
+    loo_train_df, _ = mf.create_loo_split(
+        "elements", "Fe", keep_n_elements_in_train=2, output_dir=str(first)
+    )
+    if _e2e_leaks(mf, "elements", 2, loo_train_df, ["Fe"]):
+        problems.append("LOO Fe: train rows hold Fe")
+    problems += _e2e_from_json_problems(data, cifs, first, second)
+
+    with open(TEST_DIR + "test_elements.json") as fp:
+        small_cifs = json.load(fp)
+    small_data = pd.read_csv(TEST_DIR + "test_elements.csv", header=0)
+    small_first, small_second = tmp_path / "small_first", tmp_path / "small_second"
+    small_first.mkdir()
+    small_second.mkdir()
+    problems += _e2e_tvt(MatFold(small_data, small_cifs), small_first, "elements", "elements", {})
+    problems += _e2e_from_json_problems(small_data, small_cifs, small_first, small_second)
+
+    # 5 splits x 3 CSVs; 3 outer x (1 + 2 inner) x train/test + summary; LOO train/test + summary
+    assert len(_split_files(first, ".csv")) == 5 * 3 + (3 * 3 * 2 + 1) + (2 + 1)
+    assert not problems, "\n".join(problems)

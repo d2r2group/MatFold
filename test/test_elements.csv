@@ -25,3 +25,18 @@ mp-11831,"['Yb', 'Zn', 'Sn']"
 mp-11831,"['Yb', 'Zn', 'Sn']"
 mp-11831,"['Yb', 'Zn', 'Sn']"
 mp-30493,"['Zn', 'Cd', 'Pt']"
+synthetic-MgO-rocksalt,"['Mg', 'O']"
+synthetic-Mg-bcc,['Mg']
+synthetic-Mg-bcc,['Mg']
+synthetic-CaO-rocksalt,"['Ca', 'O']"
+synthetic-Ca-bcc,['Ca']
+synthetic-Ca-bcc,['Ca']
+synthetic-SrO-rocksalt,"['Sr', 'O']"
+synthetic-Sr-bcc,['Sr']
+synthetic-Sr-bcc,['Sr']
+synthetic-BaO-rocksalt,"['Ba', 'O']"
+synthetic-Ba-bcc,['Ba']
+synthetic-Ba-bcc,['Ba']
+synthetic-NiO-rocksalt,"['Ni', 'O']"
+synthetic-Ni-bcc,['Ni']
+synthetic-Ni-bcc,['Ni']
