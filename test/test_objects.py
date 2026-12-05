@@ -40,6 +40,14 @@ def _structure_ids(df):
     return [str(tag).split(":")[0] for tag in df.iloc[:, 0]]
 
 
+@pytest.fixture(scope="module")
+def small_test_data(test_data):
+    """`test_data` with one row per bulk ID (250 rows), for the slow object-cell checksums."""
+    cifs, data = test_data
+    first_rows = ~pd.Series(_structure_ids(data)).duplicated().to_numpy()
+    return cifs, data[first_rows].reset_index(drop=True)
+
+
 def _to_atoms(structure):
     from pymatgen.io.ase import AseAtomsAdaptor
 
@@ -75,10 +83,10 @@ def _assert_holds_original_objects(returned_df, df, columns):
 # --- Returned DataFrames hold the original objects ---
 
 
-def test_split_dataframes_hold_original_objects(test_data, tmp_path):
+def test_split_dataframes_hold_original_objects(small_test_data, tmp_path):
     """`create_train_validation_test_splits` and `create_loo_split` return the objects of `df`."""
     pytest.importorskip("ase")
-    cifs, data = test_data
+    cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
     df["atoms"] = pd.Series([_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object)
     mf = MatFold(df, cifs)
@@ -102,9 +110,9 @@ def test_split_dataframes_hold_original_objects(test_data, tmp_path):
 # --- Data checksum of object cells ---
 
 
-def test_structure_checksum_stable_and_exact(test_data):
+def test_structure_checksum_stable_and_exact(small_test_data):
     """Equal across constructions and an `as_dict()` round trip; changes when one position moves."""
-    cifs, data = test_data
+    cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
     checksum = _checksum(df, cifs)
     assert _checksum(df, cifs) == checksum
@@ -120,10 +128,10 @@ def test_structure_checksum_stable_and_exact(test_data):
     assert _checksum(moved, cifs) != checksum
 
 
-def test_atoms_checksum_stable_and_exact(test_data):
+def test_atoms_checksum_stable_and_exact(small_test_data):
     """ASE `Atoms`: equal for copies; changes when one position moves (same cell and formula)."""
     pytest.importorskip("ase")
-    cifs, data = test_data
+    cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
     df["structure"] = [_to_atoms(s) for s in df["structure"]]
     checksum = _checksum(df, cifs)
@@ -139,9 +147,9 @@ def test_atoms_checksum_stable_and_exact(test_data):
     assert _checksum(moved, cifs) != checksum
 
 
-def test_numpy_array_checksum(test_data):
+def test_numpy_array_checksum(small_test_data):
     """Numpy array cells are hashed by dtype, shape and data."""
-    cifs, data = test_data
+    cifs, data = small_test_data
     df = data.copy()
     df["array"] = pd.Series([np.arange(3.0) + i for i in range(len(df))], index=df.index, dtype=object)
     checksum = _checksum(df, cifs)
@@ -175,10 +183,10 @@ def test_unsupported_unhashable_cell_raises(test_data, bad_cell):
     MatFold(df, cifs, write_data_checksums=False)
 
 
-def test_checksum_equal_in_init_and_from_json(test_data, tmp_path):
+def test_checksum_equal_in_init_and_from_json(small_test_data, tmp_path):
     """`from_json` with `enforce_checksums=True` accepts the df of objects it was written with."""
     pytest.importorskip("ase")
-    cifs, data = test_data
+    cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
     df["atoms"] = pd.Series([_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object)
     MatFold(df, cifs).create_train_validation_test_splits(**SPLIT_KWARGS, output_dir=str(tmp_path))
