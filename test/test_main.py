@@ -271,6 +271,42 @@ def test_nested_keep_n_elements_with_fraction_limit(mf, tmp_path):
     assert (tmp_path / "mf.chemsys.json").exists()
 
 
+def test_nested_summary_holds_plain_labels(mf, tmp_path):
+    """The nested summary CSV lists labels as plain strings, not numpy reprs (`np.str_('cubic')`)."""
+    mf.create_nested_splits("crystalsys", n_outer_splits=3, n_inner_splits=2, output_dir=tmp_path)
+    summary = pd.read_csv(tmp_path / "mf.crystalsys.summary.k3.l2.1.0.csv")
+    assert not summary["test"].str.contains("np.").any()
+    assert summary["test"].str.startswith("['").all()
+
+
+def test_nested_upper_limit_below_lower_limit_raises(mf, tmp_path):
+    """`fraction_upper_limit` below `fraction_lower_limit` raises before any file is written."""
+    with pytest.raises(ValueError, match="`fraction_upper_limit` .* greater than or equal"):
+        mf.create_nested_splits(
+            "crystalsys", n_outer_splits=2, fraction_upper_limit=0.1, fraction_lower_limit=0.2,
+            output_dir=tmp_path,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_duplicate_df_index_raises(load_test_data):
+    """A `df` with a duplicate index raises a clear `ValueError`."""
+    cifs, data = load_test_data
+    duplicated = data.copy()
+    duplicated.index = [0] * len(duplicated)
+    with pytest.raises(ValueError, match="duplicate values"):
+        MatFold(duplicated, cifs)
+
+
+def test_empty_df_raises(load_test_data):
+    """An empty `df`, or a `return_frac` that selects no structure, raises a clear `ValueError`."""
+    cifs, data = load_test_data
+    with pytest.raises(ValueError, match="`df` is empty"):
+        MatFold(data.iloc[:0], cifs)
+    with pytest.raises(ValueError, match="selects no structures"):
+        MatFold(data, cifs, return_frac=1e-4)
+
+
 def test_nested_index_split_with_lower_limit(mf, tmp_path):
     """A nested `index` split with a lower limit below every row's fraction runs."""
     mf.create_nested_splits(
@@ -438,6 +474,7 @@ def test_path_and_numpy_parameters_serialize(load_test_data, tmp_path):
     assert _split_files(first, ".csv") == _split_files(second, ".csv")
 
 
+@pytest.mark.filterwarnings("ignore:`default_train` labels")
 def test_unserializable_parameter_raises_before_writing(mf, tmp_path):
     """A parameter JSON cannot hold raises before any file is written (no truncated JSON)."""
     with pytest.raises(TypeError):
@@ -543,7 +580,7 @@ def _from_json_warnings(load_test_data, json_path, serialized, enforce_checksums
 
 
 def test_json_records_library_versions(load_test_data, tmp_path):
-    """The JSON records the installed MatFold, pymatgen and spglib versions."""
+    """The JSON records the installed MatFold, pymatgen, spglib and numpy versions."""
     from importlib.metadata import version
 
     from MatFold import __version__
@@ -552,6 +589,7 @@ def test_json_records_library_versions(load_test_data, tmp_path):
     assert serialized["MatFold"] == f"v{__version__}"
     assert serialized["pymatgen"] == version("pymatgen")
     assert serialized["spglib"] == version("spglib")
+    assert serialized["numpy"] == version("numpy")
 
 
 def test_from_json_no_warning_for_current_json(load_test_data, tmp_path):
@@ -561,22 +599,55 @@ def test_from_json_no_warning_for_current_json(load_test_data, tmp_path):
     assert not [m for m in messages if "MatFold" in m]
 
 
-@pytest.mark.parametrize("library", ["pymatgen", "spglib"])
-def test_from_json_warns_on_library_version_mismatch(load_test_data, tmp_path, library):
-    """`from_json` warns when the JSON's pymatgen or spglib version differs from the installed one."""
+@pytest.mark.parametrize(
+    "library, effect", [("pymatgen", "Symmetry labels"), ("spglib", "Symmetry labels"), ("numpy", "Random draws")]
+)
+def test_from_json_warns_on_library_version_mismatch(load_test_data, tmp_path, library, effect):
+    """`from_json` warns when the JSON's pymatgen, spglib or numpy version differs from the installed one."""
     json_path, serialized = _write_json(load_test_data, tmp_path)
     serialized[library] = "0.0.1"
     messages = _from_json_warnings(load_test_data, json_path, serialized)
-    assert any(library in m and "0.0.1" in m for m in messages)
+    assert any(library in m and "0.0.1" in m and effect in m for m in messages)
 
 
 def test_from_json_warns_on_pre_v2_json(load_test_data, tmp_path):
     """`from_json` warns on a JSON written before v2.0.0 (no library versions recorded)."""
     json_path, serialized = _write_json(load_test_data, tmp_path)
     serialized["MatFold"] = "v1.3.3"
-    del serialized["pymatgen"], serialized["spglib"]
+    del serialized["pymatgen"], serialized["spglib"], serialized["numpy"]
     messages = _from_json_warnings(load_test_data, json_path, serialized)
     assert any("v1.3.3" in m and "2.0.0" in m for m in messages)
+
+
+def test_from_json_bulk_dict_checksum_error_names_v2_change(load_test_data, tmp_path):
+    """A pre-v2.0.0 JSON fails the `bulk_dict` check with a message naming the checksum change."""
+    import hashlib
+
+    cifs, data = load_test_data
+    json_path, serialized = _write_json(load_test_data, tmp_path)
+    serialized["MatFold"] = "v1.3.3"
+    del serialized["pymatgen"], serialized["spglib"], serialized["numpy"]
+    old = hashlib.md5()  # the checksum formula before v2.0.0: keys without a separator
+    for key in sorted(cifs):
+        old.update(key.encode("utf-8"))
+    serialized["data_checksums"][1] = int(old.hexdigest(), 16)
+    with open(json_path, "w") as f:
+        json.dump(serialized, f)
+    with pytest.warns(UserWarning, match="before v2.0.0"):
+        with pytest.raises(ValueError, match="v2.0.0 changed the `bulk_dict` checksum.*enforce_checksums=False"):
+            MatFold.from_json(data, cifs, str(json_path), create_splits=False)
+    with pytest.warns(UserWarning, match="before v2.0.0"):
+        MatFold.from_json(data, cifs, str(json_path), create_splits=False, enforce_checksums=False)
+
+
+def test_from_json_df_checksum_error_hints_round_trip(load_test_data, tmp_path):
+    """A `df` checksum mismatch suggests reading CSVs with `float_precision="round_trip"`."""
+    cifs, data = load_test_data
+    json_path, serialized = _write_json(load_test_data, tmp_path)
+    changed = data.copy()
+    changed.iloc[0, 2] = changed.iloc[0, 2] + 1e-12
+    with pytest.raises(ValueError, match='float_precision="round_trip"'):
+        MatFold.from_json(changed, cifs, str(json_path), create_splits=False)
 
 
 def test_from_json_warns_without_checksums(load_test_data, tmp_path):

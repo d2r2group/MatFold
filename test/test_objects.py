@@ -273,3 +273,57 @@ def test_import_does_not_import_ase():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_nested_as_dict_objects_checksum(small_test_data):
+    """A `Structure` with `Magmom` site properties (objects nested in `as_dict()`) is checksummed."""
+    from pymatgen.core import Lattice
+    from pymatgen.electronic_structure.core import Magmom
+
+    from MatFold.main import _df_checksum
+
+    def with_magmoms(z):
+        structure = Structure(Lattice.cubic(3.0), ["Fe", "Fe"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+        structure.add_site_property("magmom", [Magmom([0, 0, z]), Magmom([0, 0, -z])])
+        return pd.DataFrame({"structure": pd.Series([structure], dtype=object)})
+
+    assert _df_checksum(with_magmoms(1.0)) == _df_checksum(with_magmoms(1.0))
+    assert _df_checksum(with_magmoms(1.0)) != _df_checksum(with_magmoms(2.0))
+
+
+class _FakeAtoms:
+    """An ASE-like `Atoms` (duck typed) with a given cell."""
+
+    def __init__(self, cell):
+        self._cell = np.asarray(cell, dtype=float)
+
+    def get_cell(self):
+        return self._cell
+
+    def get_chemical_symbols(self):
+        return ["H", "H"]
+
+    def get_scaled_positions(self, wrap=True):
+        return np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]])
+
+    def get_pbc(self):
+        return np.array([False, False, False])
+
+
+def test_atoms_without_3d_cell_raises():
+    """An ASE-like `Atoms` with a zero cell (a molecule) raises a clear `ValueError`."""
+    from MatFold.main import _to_structure
+
+    with pytest.raises(ValueError, match="without a 3D cell"):
+        _to_structure(_FakeAtoms(np.zeros((3, 3))), "molecule")
+    assert _to_structure(_FakeAtoms(np.eye(3) * 3.0), "box").lattice.volume == pytest.approx(27.0)
+
+
+def test_bulk_dict_checksum_separates_keys():
+    """Key sets that concatenate to the same string differ; non-string keys raise."""
+    from MatFold.main import _bulk_dict_checksum
+
+    assert _bulk_dict_checksum({"ab": 0, "c": 0}) != _bulk_dict_checksum({"a": 0, "bc": 0})
+    assert _bulk_dict_checksum({"a": 0, "b": 1}) == _bulk_dict_checksum({"b": 2, "a": 3})
+    with pytest.raises(ValueError, match="keys must be strings.*`int`"):
+        _bulk_dict_checksum({"a": 0, 1: 0})

@@ -9,12 +9,12 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import warnings
 from importlib.metadata import PackageNotFoundError, version
 from types import FrameType
-from itertools import combinations
 from typing import Any
 
 import numpy as np
@@ -27,17 +27,27 @@ from .utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validat
     _validate_inputs, _check_split_indices_passed, VALID_SPLIT_TYPES
 
 # Test-label selection (`_select_test_labels`): greedy fill attempts, each on a fresh shuffle,
-# before the combination search; and the number of combinations the search may check.
+# before the combination search; and the number of label sets the search may check.
 GREEDY_FILL_ATTEMPTS = 50
 SEARCH_CHECK_BUDGET = 100_000
+# Slack when turning fractions into material counts, so that float error (e.g.
+# `(0.2 - 0.05) * 100 = 15.000000000000002`) never moves a bound past a whole count.
+_COUNT_BOUND_EPS = 1e-6
 # Split types whose materials carry several labels (a material goes to test if any is held out).
 MULTI_LABEL_SPLIT_TYPES = ("elements", "periodictablerows", "periodictablegroups")
 # Number of set bits of each byte value, to count materials in packed bit rows.
 _POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.int64)
 # JSONs written by earlier versions (global RNG, naive branch) may not reproduce their splits.
 FIRST_REPRODUCIBLE_VERSION = (2, 0, 0)
-# Libraries whose versions affect the split labels (symmetry analysis), recorded in the JSON.
-RECORDED_LIBRARIES = ("pymatgen", "spglib")
+# Libraries whose versions affect the splits, recorded in the JSON, with what they affect:
+# pymatgen and spglib the symmetry labels, numpy the random draws (NEP 19 does not promise a
+# stable `Generator` stream across versions).
+RECORDED_LIBRARIES = ("pymatgen", "spglib", "numpy")
+_RECORDED_LIBRARY_EFFECTS = {
+    "pymatgen": "Symmetry labels",
+    "spglib": "Symmetry labels",
+    "numpy": "Random draws",
+}
 
 
 def _installed_version(package: str) -> str | None:
@@ -88,6 +98,17 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
+def _as_dict_json_default(obj: Any) -> Any:
+    """Like `_json_default`, and turn nested pymatgen-like objects into their stripped `as_dict()`.
+
+    Nested objects (e.g. `Magmom` site properties) lose the `@module`, `@class` and `@version`
+    keys, like the top-level `as_dict()`.
+    """
+    if _is_pymatgen_like(obj):
+        return _strip_as_dict_meta(obj.as_dict())
+    return _json_default(obj)
+
+
 def _json_param_default(obj: Any) -> Any:
     """Turn paths and numpy values in split parameters into JSON-serializable ones."""
     if isinstance(obj, os.PathLike):
@@ -108,7 +129,8 @@ def _object_cell_bytes(cell: Any) -> bytes | None:
 
     numpy arrays: dtype, shape and data. ASE-like `Atoms`: symbols, cell, scaled positions and
     pbc as fixed-dtype arrays. pymatgen-like objects: `as_dict()` as sorted-key JSON without the
-    `@module`, `@class` and `@version` keys. Floats are taken bit for bit (no tolerance).
+    `@module`, `@class` and `@version` keys, at every level (also in objects nested in it, such as
+    `Magmom` site properties). Floats are taken bit for bit (no tolerance).
     """
     if isinstance(cell, np.ndarray):
         return b"ndarray:" + _array_bytes(cell)
@@ -122,7 +144,7 @@ def _object_cell_bytes(cell: Any) -> bytes | None:
         return b"atoms:" + b"|".join(_array_bytes(x) for x in parts)
     if _is_pymatgen_like(cell):
         as_dict = _strip_as_dict_meta(cell.as_dict())
-        return b"as_dict:" + json.dumps(as_dict, sort_keys=True, default=_json_default).encode()
+        return b"as_dict:" + json.dumps(as_dict, sort_keys=True, default=_as_dict_json_default).encode()
     return None
 
 
@@ -177,10 +199,23 @@ def _df_checksum(df: pd.DataFrame) -> int:
 
 
 def _bulk_dict_checksum(bulk_dict: dict[str, Any]) -> int:
-    """Return the checksum of the keys of `bulk_dict` (not its values, so any value form matches)."""
+    """Return the checksum of the keys of `bulk_dict` (not its values, so any value form matches).
+
+    Each key is followed by a NUL separator, so `{"ab", "c"}` and `{"a", "bc"}` differ. (MatFold
+    before v2.0.0 had no separator, so its stored checksums differ from these.)
+
+    :raises ValueError: If a key is not a string.
+    """
+    non_str = [key for key in bulk_dict if not isinstance(key, str)]
+    if non_str:
+        raise ValueError(
+            f"Error: `bulk_dict` keys must be strings (structure IDs); found {len(non_str)} other keys, "
+            f"e.g. {non_str[0]!r} of type `{type(non_str[0]).__name__}`.",
+        )
     bdh = hashlib.md5()
-    for b in sorted(bulk_dict.keys()):
+    for b in sorted(bulk_dict):
         bdh.update(b.encode("utf-8"))
+        bdh.update(b"\0")
     return int(bdh.hexdigest(), 16)
 
 
@@ -188,14 +223,19 @@ def _to_structure(value: Any, structure_id: str) -> Structure:
     """Return a pymatgen `Structure` from a `bulk_dict` value.
 
     Accepts a `Structure` or `IStructure` (returned as is), an ASE-like `Atoms` (built from its
-    cell, symbols, scaled positions and pbc, without importing `ase`) or a `Structure.as_dict()`
-    dictionary.
+    cell, symbols, scaled positions and pbc, without importing `ase`; its cell must have a
+    nonzero volume) or a `Structure.as_dict()` dictionary.
     """
     if isinstance(value, IStructure):
         return value
     if _is_ase_like(value):
-        lattice = Lattice(np.asarray(value.get_cell(), dtype=np.float64),
-                          pbc=tuple(bool(x) for x in value.get_pbc()))
+        cell = np.asarray(value.get_cell(), dtype=np.float64)
+        if abs(np.linalg.det(cell)) < 1e-8:
+            raise ValueError(
+                f"Error: `bulk_dict` value of {structure_id} is an ASE `Atoms` without a 3D cell "
+                "(zero cell volume, e.g. a molecule); bulk structures need a periodic cell.",
+            )
+        lattice = Lattice(cell, pbc=tuple(bool(x) for x in value.get_pbc()))
         return Structure(lattice, value.get_chemical_symbols(), value.get_scaled_positions(wrap=False))
     if isinstance(value, dict):
         return Structure.from_dict(value)
@@ -257,15 +297,16 @@ class MatFold:
 
         :param df: Pandas dataframe with the first column containing strings of either form `<structureid>` or
         `<structureid>:<structuretag>` (where <structureid> refers to a bulk ID and <structuretag> refers to
-        an identifier of a derivative structure). All other columns are optional and may be retained specifying the
-        `cols_to_keep` parameter described below. Columns may hold objects (e.g. pymatgen `Structure`s, ASE
+        an identifier of a derivative structure). It must not be empty and its index must be unique. All other
+        columns are optional and may be retained specifying the `cols_to_keep` parameter described below. Columns may hold objects (e.g. pymatgen `Structure`s, ASE
         `Atoms` or numpy arrays): the DataFrames returned by `create_train_validation_test_splits` and
         `create_loo_split` hold the original objects, while the written CSV files hold their string form.
         :param bulk_dict: Dictionary containing <structureid> as keys and the corresponding bulk structure as
         values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure` from its cell, symbols and
-        scaled positions; `ase` itself is not imported) or a `Structure.as_dict()` dictionary.
+        scaled positions; `ase` itself is not imported; its cell must have a nonzero volume) or a
+        `Structure.as_dict()` dictionary. The keys must be strings.
         :param return_frac: The fraction of the df dataset that is utilized during splitting.
-        Must be larger than 0.0 and equal/less than 1.0 (=100%).
+        Must be larger than 0.0 and equal/less than 1.0 (=100%), and select at least one structure.
         :param always_include_n_elements: A list of number of elements for which the corresponding materials are
         always to be included in the dataset (for cases where `return_frac` < 1.0).
         :param cols_to_keep: List of columns to keep in the splits. If left `None`, then all columns of the
@@ -277,11 +318,19 @@ class MatFold:
         any other unhashable cell raises a `ValueError`. pymatgen objects are slow to hash, mostly in their own
         `as_dict()`: about 1 ms per 40-site `Structure` (~9 s for 10k rows); ASE `Atoms` take ~20 µs each. The
         `bulk_dict` checksum covers only its keys, so `from_json` accepts any of the value forms above, whichever
-        was used to write the JSON.
+        was used to write the JSON. MatFold v2.0.0 changed the `bulk_dict` checksum (a separator after each key),
+        so JSONs written before v2.0.0 fail its check in `from_json` under `enforce_checksums=True`.
         :param seed: Seed for selecting random subset of data and splits. Every random draw
         (the `return_frac` subsample and each split) uses its own generator seeded with `seed`;
         the global `random` and `np.random` streams are neither seeded nor used.
         """
+        if len(df) == 0:
+            raise ValueError("Error: `df` is empty.")
+        if not df.index.is_unique:
+            raise ValueError(
+                "Error: The index of `df` has duplicate values; MatFold identifies rows by index. "
+                "Use e.g. `df.reset_index(drop=True)`.",
+            )
         frame = inspect.currentframe()
         if frame is None:
             raise RuntimeError("Could not get current frame")
@@ -434,6 +483,11 @@ class MatFold:
                 selection = keep_possibilities[:end_keep_index]
 
             self.df = self.df[self.df["structureid"].isin(selection)]
+            if len(self.df) == 0:
+                raise ValueError(
+                    f"Error: `return_frac` of {return_frac} selects no structures out of "
+                    f"{len(unique_structures)}; increase `return_frac`.",
+                )
 
         self.df["index"] = self.df.index
 
@@ -470,7 +524,8 @@ class MatFold:
         pymatgen or spglib version differs from the installed one, when the JSON was written
         before MatFold v2.0.0 (its splits may differ; use the MatFold version that wrote it to
         regenerate them), and when it holds no `data_checksums` while `enforce_checksums` is
-        `True` (then nothing is checked).
+        `True` (then nothing is checked). The numpy version is recorded too and also warned on, since
+        numpy does not promise the same random stream across versions.
 
         :param df: Pandas dataframe with the first column containing strings of either form
         `<structureid>` or `<structureid>:<structuretag>` (where <structureid> refers to a
@@ -486,7 +541,9 @@ class MatFold:
         :param create_splits: Whether to create splits with the same json settings. The split CSVs and
         summary are written; the split JSON is not, so `json_file` is never overwritten.
         :param enforce_checksums: If `True`, checksums of the provided `df` and `bulk_dict` are
-        compared to the checksums stored in the json_file. If they do not match, a error is raised.
+        compared to the checksums stored in the json_file. If they do not match, a error is raised;
+        a JSON written before MatFold v2.0.0 always fails the `bulk_dict` check, since v2.0.0
+        changed that checksum.
         If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is
         checked and no checksum warning is issued.
         :param write_base_str: Base string for writing split files. 
@@ -517,10 +574,20 @@ class MatFold:
             if df_checksum != serialized_dict["data_checksums"][0]:
                 raise ValueError(
                     f"Error. Data in `df` might be different to the data used during "
-                    f"JSON file generation.\nChecksums original/current: "
+                    f"JSON file generation. The checksum is exact: if `df` was read from a CSV file, "
+                    f"read it with `pd.read_csv(..., float_precision=\"round_trip\")` so that floats "
+                    f"are not changed in the last bit.\nChecksums original/current: "
                     f"{serialized_dict['data_checksums'][0]}/{df_checksum}",
                 )
             if bd_checksum != serialized_dict["data_checksums"][1]:
+                if _written_before_v2(serialized_dict):
+                    raise ValueError(
+                        f"Error. The `bulk_dict` checksum in {json_file} does not match: the JSON was "
+                        f"written by MatFold {serialized_dict.get('MatFold', 'unknown')}, and MatFold "
+                        "v2.0.0 changed the `bulk_dict` checksum (a separator after each key). Set "
+                        "`enforce_checksums=False`, or install the MatFold version that wrote the JSON.\n"
+                        f"Checksums original/current: {serialized_dict['data_checksums'][1]}/{bd_checksum}",
+                    )
                 raise ValueError(
                     "Error. Data in `bulk_dict` might be different to the data used during "
                     "JSON file generation (only keys are part of checksum, not the "
@@ -600,15 +667,18 @@ class MatFold:
         labels are shuffled and walked once, and a label is held out if it keeps the held-out
         fraction within `test_fraction + fraction_tolerance` and either fewer than `n_test_min`
         labels are held out yet or it brings the fraction closer to the target. If no fill
-        meets the target and `n_test_min` after `GREEDY_FILL_ATTEMPTS` reshuffles, a
-        combination search with a budget of `SEARCH_CHECK_BUDGET` checks runs instead; a
-        `ValueError` is raised if it finds nothing. The summary JSON records the method used
-        (`split_method_trainval_test`, `split_method_train_val`: `"greedy"` or `"search"`).
+        meets the target and `n_test_min` after `GREEDY_FILL_ATTEMPTS` reshuffles, single-label
+        split types try a fill that starts from the `n_test_min` smallest labels, and then a
+        combination search with a budget of `SEARCH_CHECK_BUDGET` checks runs; a `ValueError`
+        is raised if it finds nothing. The summary JSON records the method used
+        (`split_method_trainval_test`, `split_method_train_val`: `"greedy"`, `"smallest_first"`
+        or `"search"`).
 
         Every material holding a held-out label goes to that set, so no train (or validation)
         material holds a test label, except for materials kept in train by
         `keep_n_elements_in_train` (counted in the summary as
-        `n_keep_n_elements_in_train_with_test_label`). Any label may be held out, including
+        `n_keep_n_elements_in_train_with_test_label` and
+        `n_keep_n_elements_in_train_with_validation_label`). Any label may be held out, including
         frequent ones that fit under the target. The resulting fractions are centered on the
         targets; when `n_test_min` (or `n_validation_min`) binds for element-type splits, they
         tend to lie above them, as every held-out element sends all materials holding it to
@@ -621,7 +691,10 @@ class MatFold:
         :param validation_fraction: Fraction of the dataset to be used for validation. If omitted, the
         rest after the train and test fractions (0.0 if `train_fraction` is omitted too).
         :param test_fraction: Fraction of the dataset to be used for testing.
-        :param fraction_tolerance: Tolerance for the fraction of data in each split.
+        :param fraction_tolerance: Allowed absolute deviation of the test fraction (of the whole data set) from
+        `test_fraction`, and of the validation fraction of the train+validation data from
+        `validation_fraction / (train_fraction + validation_fraction)`. The train fraction is not checked
+        separately, so it can miss `train_fraction` by more than the tolerance.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
         in the train set by default. For example, '2' will keep all binaries in the training set, even those
         holding a test or validation label.
@@ -630,7 +703,9 @@ class MatFold:
         :param default_test: List of split labels which are put in the test set by default.
         A `ValueError` is raised if a label is in more than one of `default_train`, `default_validation`
         and `default_test`, or if a material kept in train by `keep_n_elements_in_train` holds a
-        `default_validation` or `default_test` label.
+        `default_validation` or `default_test` label. A `UserWarning` is issued for `default_*` labels
+        that no material holds (e.g. `default_test=[225]` for `sgnum`, whose labels are symbols such as
+        `Fm-3m`); they have no effect.
         :param n_validation_min: Minimum number of labels in the validation set.
         :param n_test_min: Minimum number of labels in the test set.
         :param write_base_str: Beginning string of generated file names of the written splits.
@@ -643,7 +718,8 @@ class MatFold:
 
         The split depends only on `seed`, the inputs and this call's parameters, not on earlier
         calls; `from_json` on the JSON written here reproduces it (with the same pymatgen and
-        spglib versions, which determine the symmetry labels). The JSON is written last, only if
+        spglib versions, which determine the symmetry labels, and numpy version, which determines
+        the random draws). The JSON is written last, only if
         the split succeeds.
         """
         if output_dir is None:
@@ -685,6 +761,13 @@ class MatFold:
         _check_kept_hold_no_default_label(
             self.df, keep_n_elements_in_train, split_type_validation, default_validation, "default_validation"
         )
+        # `default_train` labels apply to both steps (test, then validation split type).
+        for parameter_name, labels, split_types in [
+            ("default_train", default_train, {split_type_test, split_type_validation}),
+            ("default_validation", default_validation, {split_type_validation}),
+            ("default_test", default_test, {split_type_test}),
+        ]:
+            _warn_on_absent_labels(self.df, labels, sorted(split_types), parameter_name)
 
         path = os.path.join(output_dir, write_base_str + 
                             f".{split_type_validation}-val_{split_type_test}-test_{trainf}-{valf}-{testf}.csv")
@@ -740,6 +823,13 @@ class MatFold:
                 & _has_any_label(trainval_df, split_type_test, test_labels + default_test)
             ).sum()
         )
+        # Train materials kept by `keep_n_elements_in_train` despite holding a validation label.
+        n_kept_with_validation_label = int(
+            (
+                train_df["nelements"].isin(keep_n_elements_in_train)
+                & _has_any_label(train_df, split_type_validation, val_labels + default_validation)
+            ).sum()
+        ) if val_df is not None else 0
         summary = {
             "create_train_validation_test_splits": {
                 "split_type_validation": split_type_validation,
@@ -764,6 +854,7 @@ class MatFold:
             "split_method_trainval_test": split_method_trainval_test,
             "split_method_train_val": split_method_train_val,
             "n_keep_n_elements_in_train_with_test_label": n_kept_with_test_label,
+            "n_keep_n_elements_in_train_with_validation_label": n_kept_with_validation_label,
             "n_train_set_labels": len(train_labels),
             "n_validation_set_labels": len(val_labels),
             "n_trainvalidation_set_labels": len(trainval_labels),
@@ -816,8 +907,8 @@ class MatFold:
     ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], str]:
         """Create train and test splits based on the specified split type.
 
-        The test labels are chosen by `_select_test_labels` (greedy random fill, then a
-        budgeted combination search). A material goes to test if it holds any test label
+        The test labels are chosen by `_select_test_labels` (greedy random fill, a smallest-first
+        fill for single-label types, then a budgeted combination search). A material goes to test if it holds any test label
         (or `default_test` label), and to train otherwise. Materials kept by
         `keep_n_elements_in_train` stay in train even if they hold a test label; any other
         train material holding one raises a `ValueError`.
@@ -826,7 +917,7 @@ class MatFold:
         :param split_type: String specifying the splitting type.
         :param train_fraction: Fraction of the dataset to use for training.
         :param test_fraction: Fraction of the dataset to use for testing.
-        :param fraction_tolerance: Tolerance for the fraction of data in each split.
+        :param fraction_tolerance: Allowed absolute deviation of the test fraction from `test_fraction`.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
         in the train set by default. For example, '2' will keep all binaries in the training set.
         :param default_train: List of split labels which are put in the train set by default.
@@ -836,7 +927,7 @@ class MatFold:
         :param rng: Random generator for the label selection. If None, a new one seeded with
         `self.seed` is used.
         :return: Tuple containing train and test DataFrames, train and test set labels, and the
-        label selection method (`"greedy"` or `"search"`).
+        label selection method (`"greedy"`, `"smallest_first"` or `"search"`).
         """
         if df is None:
             df = self.df.copy()
@@ -981,6 +1072,7 @@ class MatFold:
         this limit then the corresponding indices will be forced to be in the training set by default.
         :param fraction_lower_limit: If a split possiblity is represented in the dataset with a fraction below
         this limit then the corresponding indices will be forced to be in the training set by default.
+        It must not be larger than `fraction_upper_limit`.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
         in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
         :param min_train_test_factor: Minimum factor that the training set needs to be
@@ -996,7 +1088,8 @@ class MatFold:
 
         The splits depend only on `seed`, the inputs and this call's parameters, not on earlier
         calls; `from_json` on the JSON written here reproduces them (with the same pymatgen and
-        spglib versions, which determine the symmetry labels).
+        spglib versions, which determine the symmetry labels, and numpy version, which determines
+        the random draws).
         """
         if output_dir is None:
             output_dir = os.getcwd()
@@ -1108,9 +1201,7 @@ class MatFold:
             )
 
             # Outer test structure ids
-            outer_test_set = list(
-                np.take(split_possibilities, outer_test_possibility_indices),
-            )
+            outer_test_set = np.take(split_possibilities, outer_test_possibility_indices).tolist()
 
             if verbose:
                 print(
@@ -1211,12 +1302,10 @@ class MatFold:
                     )
 
                     # Inner test structure ids
-                    inner_test_set = list(
-                        np.take(
-                            list(inner_split_possibilities),
-                            inner_test_possibility_indices,
-                        ),
-                    )
+                    inner_test_set = np.take(
+                        list(inner_split_possibilities),
+                        inner_test_possibility_indices,
+                    ).tolist()
 
                     if verbose:
                         print(
@@ -1497,6 +1586,18 @@ class MatFold:
             with open(path_serialized, "w") as f:
                 f.write(serialized_text)
 
+def _written_before_v2(serialized_dict: dict) -> bool:
+    """Return whether a loaded MatFold JSON was written before v2.0.0.
+
+    Every JSON since v2.0.0 records library versions; checking for them as well keeps
+    development builds before the v2.0.0 tag (which report e.g. v1.3.4.dev1) from counting.
+    """
+    json_version = str(serialized_dict.get("MatFold", "unknown"))
+    return _version_tuple(json_version) < FIRST_REPRODUCIBLE_VERSION and not any(
+        lib in serialized_dict for lib in RECORDED_LIBRARIES
+    )
+
+
 def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) -> None:
     """Warn if the JSON cannot reproduce its splits exactly with the installed versions.
 
@@ -1504,12 +1605,7 @@ def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) 
     :param json_file: Path of the JSON, for the warning messages.
     """
     json_version = str(serialized_dict.get("MatFold", "unknown"))
-    # Every JSON since v2.0.0 records the library versions; checking for them as well keeps
-    # development builds before the v2.0.0 tag (which report e.g. v1.3.4.dev1) from warning.
-    if (
-        _version_tuple(json_version) < FIRST_REPRODUCIBLE_VERSION
-        and not all(lib in serialized_dict for lib in RECORDED_LIBRARIES)
-    ):
+    if _written_before_v2(serialized_dict):
         warnings.warn(
             f"MatFold JSON {json_file} was written by MatFold {json_version}, before v2.0.0. "
             f"Its splits may differ under MatFold v{__version__} (random draws and label "
@@ -1524,8 +1620,8 @@ def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) 
         if serialized_dict[library] != installed:
             warnings.warn(
                 f"MatFold JSON {json_file} was written with {library} {serialized_dict[library]}, "
-                f"but {library} {installed} is installed. Symmetry labels (and so the splits) "
-                "may differ.",
+                f"but {library} {installed} is installed. {_RECORDED_LIBRARY_EFFECTS[library]} "
+                "(and so the splits) may differ.",
                 UserWarning,
                 stacklevel=3,
             )
@@ -1599,7 +1695,12 @@ def _select_test_labels(
     n_test_min: int,
     rng: np.random.Generator,
 ) -> tuple[list[int], str]:
-    """Choose the test labels: a greedy random fill, then a budgeted combination search.
+    """Choose the test labels: a greedy random fill, then (single-label types) a smallest-first
+    fill, then a budgeted combination search.
+
+    The fraction bounds become whole material counts (with a small slack for float error), so a
+    test set exactly at `test_fraction - fraction_tolerance` or `test_fraction + fraction_tolerance`
+    is accepted at either end.
 
     Greedy fill: shuffle the labels with `rng` and walk them once. Skip a label if the test
     fraction would exceed `test_fraction + fraction_tolerance`; otherwise add it if fewer than
@@ -1607,9 +1708,15 @@ def _select_test_labels(
     `test_fraction`. Success: the fraction is within `fraction_tolerance` and at least
     `n_test_min` labels are chosen. Otherwise reshuffle, up to `GREEDY_FILL_ATTEMPTS` times.
 
-    Search: check combinations of `n_test_min` or more labels (in a shuffled order, smallest
-    first) and return the first within `fraction_tolerance`, after at most
-    `SEARCH_CHECK_BUDGET` checks.
+    Smallest-first fill (single-label types only): start from the `n_test_min` smallest labels,
+    which decides exactly whether `n_test_min` labels fit under the upper bound, then add the
+    other labels by the greedy rule, in a shuffled order.
+
+    Search: walk combinations of `n_test_min` or more labels (in a shuffled order, smallest
+    first) and return the first within `fraction_tolerance`. Adding a label never shrinks the
+    test set, so a partial combination already above the upper bound is not extended, and once
+    every combination of some size is above it, larger sizes are not tried. Each extension
+    counts as one check, up to `SEARCH_CHECK_BUDGET`.
 
     :param coverage: Material counts of the candidate labels.
     :param n_default_test: Number of materials in test by default (`default_test`).
@@ -1618,47 +1725,157 @@ def _select_test_labels(
     :param fraction_tolerance: Allowed deviation from `test_fraction`.
     :param n_test_min: Minimum number of test labels.
     :param rng: Random generator for the shuffles.
-    :return: Indices of the chosen labels and the method that found them (`"greedy"` or
-    `"search"`).
-    :raises ValueError: If the search finds no combination or runs out of its budget.
+    :return: Indices of the chosen labels and the method that found them (`"greedy"`,
+    `"smallest_first"` or `"search"`).
+    :raises ValueError: If no combination exists or the search runs out of its budget.
     """
-
-    def deviation(n_test: int) -> float:
-        return (n_default_test + n_test) / n_total - test_fraction
-
-    for _ in range(GREEDY_FILL_ATTEMPTS):
-        state, chosen = coverage.empty(), []
-        current = deviation(0)
-        for i in rng.permutation(coverage.n_labels).tolist():
-            new_state = coverage.add(state, i)
-            new = deviation(coverage.count(new_state))
-            if new > fraction_tolerance:
-                continue
-            if len(chosen) < n_test_min or abs(new) < abs(current):
-                state, current = new_state, new
-                chosen.append(i)
-        if abs(current) <= fraction_tolerance and len(chosen) >= n_test_min:
-            return chosen, "greedy"
-
+    # Target and bounds as numbers of covered (non-default) test materials.
+    target = test_fraction * n_total - n_default_test
+    lower = math.ceil((test_fraction - fraction_tolerance) * n_total - _COUNT_BOUND_EPS) - n_default_test
+    upper = math.floor((test_fraction + fraction_tolerance) * n_total + _COUNT_BOUND_EPS) - n_default_test
     hint = "Lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance`."
-    order = rng.permutation(coverage.n_labels).tolist()
-    n_checks = 0
-    for r in range(n_test_min, coverage.n_labels + 1):
-        for combination in combinations(order, r):
-            if n_checks == SEARCH_CHECK_BUDGET:
-                raise ValueError(
-                    f"No split labels found such that the test fraction is {test_fraction} within "
-                    f"tolerance {fraction_tolerance} with at least {n_test_min} labels: the greedy "
-                    f"fill failed {GREEDY_FILL_ATTEMPTS} times and the combination search gave up "
-                    f"after {SEARCH_CHECK_BUDGET} checks. {hint}"
-                )
-            n_checks += 1
-            if abs(deviation(coverage.count_of(combination))) <= fraction_tolerance:
-                return list(combination), "search"
-    raise ValueError(
+    no_combination = ValueError(
         f"No combination of split labels gives a test fraction of {test_fraction} within "
         f"tolerance {fraction_tolerance} with at least {n_test_min} labels. {hint}"
     )
+
+    def succeeded(state: Any, chosen: list[int]) -> bool:
+        return lower <= coverage.count(state) <= upper and len(chosen) >= n_test_min
+
+    for _ in range(GREEDY_FILL_ATTEMPTS):
+        state, chosen = _greedy_fill(
+            coverage, coverage.empty(), [], rng.permutation(coverage.n_labels).tolist(),
+            target, upper, n_test_min,
+        )
+        if succeeded(state, chosen):
+            return chosen, "greedy"
+
+    if not coverage.multi_label:
+        filled = _smallest_first_fill(coverage, target, upper, n_test_min, rng)
+        if filled is None:
+            raise no_combination
+        if succeeded(*filled):
+            return filled[1], "smallest_first"
+
+    found = _search_test_labels(coverage, n_test_min, lower, upper, rng.permutation(coverage.n_labels).tolist())
+    if found is None:
+        raise no_combination
+    if found == "budget":
+        raise ValueError(
+            f"No split labels found such that the test fraction is {test_fraction} within "
+            f"tolerance {fraction_tolerance} with at least {n_test_min} labels: the greedy "
+            f"fill failed {GREEDY_FILL_ATTEMPTS} times and the combination search gave up "
+            f"after {SEARCH_CHECK_BUDGET} checks. {hint}"
+        )
+    return found, "search"
+
+
+def _greedy_fill(
+    coverage: _LabelCoverage,
+    state: Any,
+    chosen: list[int],
+    order: list[int],
+    target: float,
+    upper: int,
+    n_test_min: int,
+) -> tuple[Any, list[int]]:
+    """Walk the label indices in `order` by the greedy rule, from `chosen` with coverage `state`.
+
+    A label is skipped if the coverage would exceed `upper`; otherwise it is added if fewer than
+    `n_test_min` labels are chosen, or if it brings the coverage strictly closer to `target`.
+
+    :return: The final coverage state and chosen label indices (`chosen`, extended).
+    """
+    distance = abs(coverage.count(state) - target)
+    for i in order:
+        new_state = coverage.add(state, i)
+        new_count = coverage.count(new_state)
+        if new_count > upper:
+            continue
+        new_distance = abs(new_count - target)
+        if len(chosen) < n_test_min or new_distance < distance:
+            state, distance = new_state, new_distance
+            chosen.append(i)
+    return state, chosen
+
+
+def _smallest_first_fill(
+    coverage: _LabelCoverage,
+    target: float,
+    upper: int,
+    n_test_min: int,
+    rng: np.random.Generator,
+) -> tuple[Any, list[int]] | None:
+    """Fill from the `n_test_min` smallest labels (single-label types), then by the greedy rule.
+
+    Labels don't overlap, so the `n_test_min` smallest cover the fewest materials of any
+    `n_test_min` labels: if they exceed `upper`, no valid set exists. The other labels are then
+    walked in a shuffled order by `_greedy_fill`; labels of equal size are taken in random order.
+
+    :return: The coverage state and chosen label indices, or `None` if no `n_test_min` labels
+    fit under `upper`.
+    """
+    if n_test_min > coverage.n_labels:
+        return None
+    order = rng.permutation(coverage.n_labels).tolist()
+    smallest = sorted(order, key=lambda i: coverage.count_of((i,)))[:n_test_min]  # stable sort
+    state = coverage.count_of(tuple(smallest))
+    if state > upper:
+        return None
+    smallest_set = set(smallest)
+    rest = [i for i in order if i not in smallest_set]
+    return _greedy_fill(coverage, state, list(smallest), rest, target, upper, n_test_min)
+
+
+def _search_test_labels(
+    coverage: _LabelCoverage,
+    n_test_min: int,
+    lower: int,
+    upper: int,
+    order: list[int],
+) -> list[int] | str | None:
+    """Return the first combination (in `order`, smallest first) covering `lower`..`upper` materials.
+
+    Combinations of each size are walked depth first in lexicographic order of their positions
+    in `order`; a partial combination covering more than `upper` materials is not extended
+    (coverage only grows), and if no combination of a size stays within `upper`, the search
+    ends. Every coverage computed counts as one check.
+
+    :return: The label indices found, `"budget"` if `SEARCH_CHECK_BUDGET` checks ran out first,
+    or `None` if no combination of `n_test_min` or more labels fits.
+    """
+    n_labels = len(order)
+    n_checks = 0
+    for size in range(max(n_test_min, 1), n_labels + 1):
+        fits_upper = False
+        positions: list[int] = []  # positions in `order` of the partial combination
+        states = [coverage.empty()]  # coverage of each prefix of `positions`
+        next_position = 0
+        while True:
+            depth = len(positions)
+            if next_position <= n_labels - (size - depth):
+                if n_checks == SEARCH_CHECK_BUDGET:
+                    return "budget"
+                n_checks += 1
+                state = coverage.add(states[-1], order[next_position])
+                count = coverage.count(state)
+                if count <= upper:
+                    if depth + 1 == size:
+                        fits_upper = True
+                        if count >= lower:
+                            return [order[p] for p in positions] + [order[next_position]]
+                    else:
+                        positions.append(next_position)
+                        states.append(state)
+                next_position += 1
+                continue
+            if not positions:
+                break
+            next_position = positions.pop() + 1
+            states.pop()
+        if not fits_upper:
+            return None
+    return None
 
 
 def _check_default_labels_disjoint(**default_label_lists: list) -> None:
@@ -1708,6 +1925,31 @@ def _check_kept_hold_no_default_label(
             f"`{parameter_name}` labels {sorted(held, key=str)}, so they would be in train and "
             f"{parameter_name.removeprefix('default_')} at once. Remove those labels from `{parameter_name}` "
             "or change `keep_n_elements_in_train`."
+        )
+
+
+def _warn_on_absent_labels(
+    df: pd.DataFrame, labels: list, split_types: list[str], parameter_name: str
+) -> None:
+    """Warn about the `labels` that no material of `df` holds for any of `split_types`.
+
+    :param df: DataFrame containing the dataset.
+    :param labels: The labels of a `default_*` parameter.
+    :param split_types: Split types whose labels `labels` may be.
+    :param parameter_name: Name of the parameter holding `labels`, for the message.
+    """
+    if not labels:
+        return
+    present = set()
+    for split_type in split_types:
+        present.update(_get_unique_split_possibilities(df, [], split_type))
+    absent = [label for label in labels if label not in present]
+    if absent:
+        warnings.warn(
+            f"`{parameter_name}` labels {absent} are not {' or '.join(split_types)} labels of any "
+            "material and have no effect.",
+            UserWarning,
+            stacklevel=3,
         )
 
 

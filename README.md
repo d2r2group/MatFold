@@ -111,19 +111,27 @@ Every material holding a held-out label goes to that set, so no train or validat
   element-type splits (`elements`, `periodictablerows`, `periodictablegroups`), they tend to lie above the target,
   because every held-out element sends all materials containing it to that set.
 - If no fill meets the target fraction and minimum label count after a fixed number of reshuffles
-  (`MatFold.main.GREEDY_FILL_ATTEMPTS`), a combination search runs instead. It checks a limited number of combinations
-  (`MatFold.main.SEARCH_CHECK_BUDGET`) and otherwise raises a `ValueError`; lower `n_test_min`
-  (or `n_validation_min`) or raise `fraction_tolerance` in that case.
+  (`MatFold.main.GREEDY_FILL_ATTEMPTS`), split types with one label per material (all but the element-type ones)
+  try a fill that starts from the `n_test_min` smallest labels; if even those exceed the target, no split exists
+  and a `ValueError` is raised at once. Otherwise a combination search runs. It skips label sets that already
+  exceed the target, checks a limited number of sets (`MatFold.main.SEARCH_CHECK_BUDGET`) and otherwise raises a
+  `ValueError`; lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance` in that case.
+- `fraction_tolerance` bounds the test fraction (of the whole data set) and the validation fraction of the
+  train+validation data, both bounds included. The train fraction is not checked on its own, so it can miss
+  `train_fraction` by more than the tolerance.
 - `keep_n_elements_in_train` takes precedence over held-out labels: the materials it keeps in train may contain a
   test or validation label (for example, `keep_n_elements_in_train=2` keeps every binary in train, including
   binaries with a held-out element). The same applies in `create_nested_splits` and `create_loo_split`.
   This covers the labels the fill chooses, not `default_validation` and `default_test`: a kept material holding
   one of those raises a `ValueError`.
+- `default_*` labels that no material holds (*e.g.*, `default_test=[225]` for `sgnum`, whose labels are symbols
+  such as `Fm-3m`) have no effect; a `UserWarning` names them.
 
 Besides the CSV files, the function writes a `.summary.json` file. Its fields `split_method_trainval_test` and
-`split_method_train_val` record how the labels were chosen (`"greedy"` or `"search"`), and
+`split_method_train_val` record how the labels were chosen (`"greedy"`, `"smallest_first"` or `"search"`),
 `n_keep_n_elements_in_train_with_test_label` counts the train/validation materials kept by
-`keep_n_elements_in_train` that contain a test label.
+`keep_n_elements_in_train` that contain a test label, and `n_keep_n_elements_in_train_with_validation_label`
+the train materials it keeps that contain a validation label.
 
 ### Reproducibility
 
@@ -134,14 +142,18 @@ so the file it reads stays unchanged.
 A split depends only on `seed`, the data and the parameters of that call, not on splits made earlier on the
 same `MatFold` instance. `MatFold` neither seeds nor uses the global `random` and `np.random` streams.
 
-The JSON also records the installed `MatFold`, `pymatgen` and `spglib` versions, since the symmetry labels
-(`sgnum`, `pointgroup`, `crystalsys`) can change between pymatgen/spglib versions. `from_json` issues a
-`UserWarning` when
+The JSON also records the installed `MatFold`, `pymatgen`, `spglib` and `numpy` versions, since the symmetry
+labels (`sgnum`, `pointgroup`, `crystalsys`) can change between pymatgen/spglib versions, and numpy does not
+promise the same random stream across versions. `from_json` issues a `UserWarning` when
 
-- the JSON's pymatgen or spglib version differs from the installed one;
+- the JSON's pymatgen, spglib or numpy version differs from the installed one;
 - the JSON was written before `MatFold` v2.0.0 (its splits may differ; install the version that wrote it to
   regenerate them);
 - the JSON holds no data checksums while `enforce_checksums=True` (then `df` and `bulk_dict` cannot be checked).
+
+The `df` checksum is exact: if `df` is read from a CSV file, read it with
+`pd.read_csv(..., float_precision="round_trip")`, so that floats come back unchanged. The `bulk_dict` checksum
+of a JSON written before v2.0.0 uses another formula, so it never matches under `enforce_checksums=True`.
 
 ### Example Use
 
@@ -237,13 +249,13 @@ MatFold class constructor
 
 - `df`: Pandas dataframe with the first column containing strings of either form `<structureid>` or
 `<structureid>:<structuretag>` (where \<structureid> refers to a bulk ID and \<structuretag> refers to
-an identifier of a derivative structure). All other columns are optional and may be retained specifying the
-`cols_to_keep` parameter described below.
-- `bulk_dict`: Dictionary containing \<structureid> as keys and the corresponding bulk structure as
-values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure`; `ase` itself is not imported)
-or a `Structure.as_dict()` dictionary.
+an identifier of a derivative structure). It must not be empty and its index must be unique. All other columns
+are optional and may be retained specifying the `cols_to_keep` parameter described below.
+- `bulk_dict`: Dictionary containing \<structureid> as keys (strings) and the corresponding bulk structure as
+values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure`; `ase` itself is not imported;
+its cell must have a nonzero volume) or a `Structure.as_dict()` dictionary.
 - `return_frac`: The fraction of the df dataset that is utilized during splitting.
-Must be larger than 0.0 and equal/less than 1.0 (=100%).
+Must be larger than 0.0 and equal/less than 1.0 (=100%), and select at least one structure.
 - `always_include_n_elements`: A list of number of elements for which the corresponding materials are
 always to be included in the dataset (for cases where `return_frac` < 1.0).
 - `cols_to_keep`: List of columns to keep in the splits. If left `None`, then all columns of the
@@ -280,7 +292,7 @@ previously generated by the `create_nested_splits`, `create_train_validation_tes
 or `create_loo_split` methods. The same `df` and `bulk_dict` used during the original 
 split creation must be provided to guarantee that the exact splits are regenerated.
 Each JSON reproduces its own split, regardless of the splits made before it on the same instance.
-A `UserWarning` is issued on a pymatgen/spglib version mismatch, for a JSON written before v2.0.0,
+A `UserWarning` is issued on a pymatgen/spglib/numpy version mismatch, for a JSON written before v2.0.0,
 and for a JSON without data checksums when `enforce_checksums=True` (see [Reproducibility](#reproducibility)).
 
 **Arguments**:
@@ -296,8 +308,8 @@ form used to write the JSON, since only the keys are checksummed).
 - `create_splits`: Whether to create splits with the same json settings. The split CSVs and summary are
 written; the split JSON is not, so `json_file` is never overwritten.
 - `enforce_checksums`: If `True`, checksums of the provided `df` and `bulk_dict` are compared to the 
-checksums stored in the json_file. If they do not match, a error is raised. If the json_file holds no 
-checksums, a warning is issued instead. If `False`, nothing is checked and no checksum warning is issued.
+checksums stored in the json_file. If they do not match, a error is raised (a JSON written before v2.0.0
+always fails the `bulk_dict` check). If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is checked and no checksum warning is issued.
 - `write_base_str`: Base string for writing split files. If not `None`, overwrites the value stored 
 in the json_file.
 - `param output_dir`: Directory where split files are written to. If not `None`, overwrites the value stored 
@@ -364,7 +376,9 @@ and test fractions.
 - `validation_fraction`: Fraction of the dataset to be used for validation. If omitted, the rest after the
 train and test fractions (0.0 if `train_fraction` is omitted too).
 - `test_fraction`: Fraction of the dataset to be used for testing.
-- `fraction_tolerance`: Tolerance for the fraction of data in each split.
+- `fraction_tolerance`: Allowed absolute deviation of the test fraction from `test_fraction`, and of the
+validation fraction of the train+validation data from `validation_fraction / (train_fraction + validation_fraction)`.
+The train fraction is not checked on its own.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
 in the train set by default. For example, '2' will keep all binaries in the training set, even those
 holding a test or validation label.
@@ -372,7 +386,8 @@ holding a test or validation label.
 - `default_validation`: List of split labels which are put in the validation set by default.
 - `default_test`: List of split labels which are put in the test set by default. A `ValueError` is raised if a
 label is in more than one of `default_train`, `default_validation` and `default_test`, or if a material kept in
-train by `keep_n_elements_in_train` holds a `default_validation` or `default_test` label.
+train by `keep_n_elements_in_train` holds a `default_validation` or `default_test` label. A `UserWarning` is
+issued for `default_*` labels that no material holds.
 - `n_validation_min`: Minimum number of labels in the validation set.
 - `n_test_min`: Minimum number of labels in the test set.
 - `write_base_str`: Beginning string of generated file names of the written splits.
@@ -425,6 +440,7 @@ number of test possiblities (i.e., each outer test set holds one possibility out
 this limit then the corresponding indices will be forced to be in the training set by default.
 - `fraction_lower_limit`: If a split possiblity is represented in the dataset with a fraction below
 this limit then the corresponding indices will be forced to be in the training set by default.
+It must not be larger than `fraction_upper_limit`.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
 in the train set by default (i.e., not k-folded). For example, '2' will keep all binaries in the training set.
 - `min_train_test_factor`: Minimum factor that the training set needs to be

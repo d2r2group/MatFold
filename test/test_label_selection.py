@@ -1,12 +1,13 @@
 """Tests for the test-label selection of `create_train_validation_test_splits`.
 
-The labels are chosen by a seeded greedy random fill, with a budgeted combination search as
-fallback. No train/validation material may contain a held-out label, except those kept in
+The labels are chosen by a seeded greedy random fill, with a smallest-first fill (single-label
+types) and a budgeted combination search as fallbacks. No train/validation material may contain a held-out label, except those kept in
 train by `keep_n_elements_in_train`.
 """
 
 import json
 
+import numpy as np
 import pandas as pd
 import pytest
 from pymatgen.core import Lattice, Structure
@@ -138,11 +139,13 @@ SPLIT_CASES = {
 def test_split_properties(request, monkeypatch, tmp_path, split_type, method, keep_n):
     """No leak (apart from `keep_n_elements_in_train`), fractions and label minimum are met.
 
-    `method="search"` disables the greedy fill, so the combination search picks the labels.
+    `method="search"` disables the greedy and smallest-first fills, so the combination search
+    picks the labels.
     """
     data_name, fractions = SPLIT_CASES[split_type]
     if method == "search":
         monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+        monkeypatch.setattr("MatFold.main._smallest_first_fill", lambda *args: (0, []))
         if split_type == "index":
             data_name = "small_data"  # 1670 single-material labels exceed the search budget
     df, bulk = request.getfixturevalue(data_name)
@@ -276,8 +279,9 @@ def test_impossible_split_raises_quickly(repo_data, tmp_path):
 
 
 def test_search_budget_error(repo_data, tmp_path, monkeypatch):
-    """With the greedy fill off, `index` labels on 1670 rows exhaust the search budget."""
+    """With the fills off, `index` labels on 1670 rows exhaust the search budget."""
     monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.main._smallest_first_fill", lambda *args: (0, []))
     df, bulk = repo_data
     mf = MatFold(df, bulk)
     with pytest.raises(ValueError, match="gave up after 100000 checks"):
@@ -297,3 +301,150 @@ def test_leak_check_raises():
         _check_no_label_leak(train_df, "sgnum", ["P1"], [2])
     _check_no_label_leak(train_df, "elements", ["O"], [2])
     _check_no_label_leak(train_df, "sgnum", ["P-1"], [])
+
+
+def _coverage(split_type, rows, labels):
+    """A `_LabelCoverage` over `rows` (labels per material) for the candidate `labels`."""
+    from MatFold.main import _LabelCoverage
+
+    return _LabelCoverage(pd.DataFrame({split_type: rows}), split_type, labels, set())
+
+
+@pytest.mark.parametrize("counts", [[15, 85], [25, 75]])
+def test_fraction_bounds_inclusive_at_both_ends(counts):
+    """A test set exactly at the lower (0.15) or upper (0.25) bound is accepted.
+
+    In floats, `0.15 - 0.2 = -0.05000000000000002`, which rejected the lower bound.
+    """
+    from MatFold.main import _select_test_labels
+
+    coverage = _coverage("sgnum", ["A"] * counts[0] + ["B"] * counts[1], ["A", "B"])
+    chosen, _ = _select_test_labels(
+        coverage, n_default_test=0, n_total=100, test_fraction=0.2, fraction_tolerance=0.05,
+        n_test_min=1, rng=np.random.default_rng(0),
+    )
+    assert chosen == [0]
+
+
+def _small_and_big_labels():
+    """40 labels of 1 material and 20 of 50 (1040 rows): target 0.2 ± 0.05 is 156..260 materials.
+
+    A set of at least 40 labels fits only with 36 or more small ones, which random fills rarely
+    keep, as they take big labels early.
+    """
+    labels = [f"S{i}" for i in range(40)] + [f"B{i}" for i in range(20)]
+    rows = labels[:40] + [label for label in labels[40:] for _ in range(50)]
+    return _coverage("sgnum", rows, labels)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_smallest_first_fill_finds_tight_single_label_split(monkeypatch, seed):
+    """With the greedy fill and the search off, the smallest-first fill finds the split.
+
+    It takes the 40 small labels (40 materials), then adds big ones while they bring the
+    count closer to 208: three (190 materials, 43 labels).
+    """
+    from MatFold.main import _select_test_labels
+
+    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 0)
+    coverage = _small_and_big_labels()
+    chosen, method = _select_test_labels(
+        coverage, n_default_test=0, n_total=1040, test_fraction=0.2, fraction_tolerance=0.05,
+        n_test_min=40, rng=np.random.default_rng(seed),
+    )
+    assert method == "smallest_first"
+    assert len(chosen) == 43
+    assert set(range(40)) <= set(chosen)
+    assert coverage.count_of(tuple(chosen)) == 190
+
+
+def test_smallest_first_fill_detects_infeasible_split(monkeypatch):
+    """When the `n_test_min` smallest labels already exceed the upper bound, it raises at once.
+
+    The 45 smallest labels hold 40 + 5 * 50 = 290 materials, above 260.
+    """
+    from MatFold.main import _select_test_labels
+
+    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 0)  # the search must not run
+    with pytest.raises(ValueError, match="No combination of split labels"):
+        _select_test_labels(
+            _small_and_big_labels(), n_default_test=0, n_total=1040, test_fraction=0.2,
+            fraction_tolerance=0.05, n_test_min=45, rng=np.random.default_rng(0),
+        )
+
+
+def test_search_prunes_overshooting_combinations(monkeypatch):
+    """Multi-label search: once every pair of labels overshoots, no larger set is tried.
+
+    30 labels of 15 disjoint materials each (450 rows), target 20 ± 5 materials, at least 2
+    labels: every pair covers 30. All 4060 triples would exceed the budget of 1000 checks;
+    with pruning the search stops after the pairs and reports that no combination exists.
+    """
+    from MatFold.main import _search_test_labels, _select_test_labels
+
+    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 1000)
+    labels = [f"L{i}" for i in range(30)]
+    coverage = _coverage("elements", [[label] for label in labels for _ in range(15)], labels)
+    assert _search_test_labels(coverage, 2, 15, 25, list(range(30))) is None
+    with pytest.raises(ValueError, match="No combination of split labels"):
+        _select_test_labels(
+            coverage, n_default_test=0, n_total=450, test_fraction=20 / 450, fraction_tolerance=5 / 450,
+            n_test_min=2, rng=np.random.default_rng(0),
+        )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_search_finds_first_combination_in_order(seed):
+    """The pruned search returns the first valid combination of a plain lexicographic walk."""
+    from itertools import combinations
+
+    from MatFold.main import _search_test_labels
+
+    rng = np.random.default_rng(seed)
+    labels = [f"L{i}" for i in range(8)]
+    rows = [list(rng.choice(labels, size=rng.integers(1, 4), replace=False)) for _ in range(40)]
+    coverage = _coverage("elements", rows, labels)
+    order = rng.permutation(8).tolist()
+    lower, n_min = int(rng.integers(5, 20)), int(rng.integers(1, 4))
+    upper = lower + int(rng.integers(0, 4))
+    expected = next(
+        (
+            list(c)
+            for r in range(n_min, 9)
+            for c in combinations(order, r)
+            if lower <= coverage.count_of(c) <= upper
+        ),
+        None,
+    )
+    assert _search_test_labels(coverage, n_min, lower, upper, order) == expected
+
+
+def test_absent_default_labels_warn(repo_mf, tmp_path):
+    """`default_*` labels that no material holds warn; present ones don't."""
+    with pytest.warns(UserWarning, match=r"`default_test` labels \[225\] are not sgnum labels"):
+        repo_mf.create_train_validation_test_splits(
+            "sgnum", "sgnum", **FRACTIONS, default_test=[225], output_dir=tmp_path,
+        )
+    with pytest.warns(UserWarning, match=r"`default_train` labels \['Xx'\] are not elements or sgnum"):
+        repo_mf.create_train_validation_test_splits(
+            "sgnum", "elements", **FRACTIONS, default_train=["Xx", "Fm-3m", "O"], output_dir=tmp_path,
+        )
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        repo_mf.create_train_validation_test_splits(
+            "sgnum", "sgnum", **FRACTIONS, default_test=["Fm-3m"], output_dir=tmp_path,
+        )
+
+
+def test_keep_n_elements_validation_count_in_summary(oxide_data, tmp_path):
+    """Binaries kept in train may hold a validation element; the summary counts them."""
+    df, bulk = oxide_data
+    mf = MatFold(df, bulk)
+    train_df, val_df, _, summary = _split(mf, tmp_path, "elements", keep_n_elements_in_train=2)
+    n_kept = _leaked(mf, train_df, "elements", summary["validation_set_labels"])
+    assert n_kept > 0
+    assert summary["n_keep_n_elements_in_train_with_validation_label"] == n_kept

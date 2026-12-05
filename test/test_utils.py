@@ -48,12 +48,14 @@ def test_validate_inputs(load_sgnum_test_data):
     for split_type in VALID_SPLIT_TYPES.keys():
         _validate_inputs(mfc.df, 0.5, 0.5, split_type, None)
     _validate_inputs(mfc.df, 0.5, 0.5, "sgnum", [1])
+    with pytest.raises(ValueError, match="greater than or equal to `fraction_lower_limit`"):
+        _validate_inputs(mfc.df, 0.2, 0.3, "sgnum", None)
     with pytest.raises(ValueError):
             _validate_inputs(mfc.df, 0.5, 0.5, "spgnum", [4])
 
 def test_check_split_indices_passed():
     """Test the _check_split_indices_passed function."""
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"\(1 indices in common\)"):
         _check_split_indices_passed([0, 1, 2], [2, 3, 4], None)
     for train, test in [([], [2, 3, 4]), ([0, 1, 2], []), ([], [])]:
         with pytest.warns(UserWarning, match="is empty and split cannot be created"):

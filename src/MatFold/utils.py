@@ -412,6 +412,11 @@ def _validate_inputs(
                 "Error: `fraction_upper_limit` and `fraction_lower_limit` need to be "
                 "greater or equal to 0.0 and less or equal to 1.0",
             )
+        if fraction_upper_limit < fraction_lower_limit:
+            raise ValueError(
+                f"Error: `fraction_upper_limit` ({fraction_upper_limit}) needs to be greater than or "
+                f"equal to `fraction_lower_limit` ({fraction_lower_limit}).",
+            )
 
     if split_type.replace("_", "") not in VALID_SPLIT_TYPES.keys():
         raise ValueError(
@@ -442,7 +447,7 @@ def _check_split_indices_passed(
     if len(set(train_indices).intersection(set(test_indices))) != 0:
         raise ValueError(
             f"Error: Training and test indices are not mutually exclusive "
-            f"({len(set(train_indices).intersection(set()))} indices in common).",
+            f"({len(set(train_indices).intersection(test_indices))} indices in common).",
         )
     if min_train_test_factor is not None:
         if len(train_indices) < len(test_indices) * min_train_test_factor:
