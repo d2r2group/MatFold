@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "MatFold"
 dynamic = ["version"]
 dependencies = [
-    'numpy>=1.25',
+    'numpy>=1.26.4',
     'pandas>=2.0',
     'pymatgen>=2026.9.23'
 ]

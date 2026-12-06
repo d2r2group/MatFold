@@ -4,6 +4,7 @@
 
 # `MatFold` – Cross-validation Protocols for Materials Science Data 
 
+[![CI](https://github.com/d2r2group/MatFold/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d2r2group/MatFold/actions/workflows/ci.yml)
 ![Python - Version](https://img.shields.io/pypi/pyversions/MatFold)
 [![PyPI - Version](https://img.shields.io/pypi/v/MatFold?color=blue)](https://pypi.org/project/MatFold)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.13147391.svg)](https://doi.org/10.5281/zenodo.13147391)
@@ -28,6 +29,10 @@ Please, cite the following [paper](https://doi.org/10.1039/D4DD00250D) if you us
 	doi = {10.1039/D4DD00250D}
 }
 ```
+
+## Use of AI in Development
+
+Up to v1.3.3, the code was written fully by hand. For v2, AI (Claude Opus 5.5) was used to find and fix bugs and to refactor the code.
 
 ## Installation
 
@@ -181,27 +186,43 @@ from MatFold import MatFold
 import pandas as pd
 import json
 
-df = pd.read_csv('data.csv')  # Ensure that first column contains the correct label format
-with open('bulk.json', 'r') as fp:  
+# Ensure that first column contains the correct label format
+df = pd.read_csv("data.csv")
+with open("bulk.json", "r") as fp:
     # Ensure all bulk pymatgen dictionaries are contained with the same key as specified in `df`
     bulk_dict = json.load(fp)
 
 # Initialize MatFold and work with 50% of the dataset, but ensure to include all binary compounds
 mf = MatFold(df, bulk_dict, return_frac=0.5, always_include_n_elements=[2])
-stats = mf.split_statistics('crystalsys')
+stats = mf.split_statistics("crystalsys")
 print(stats)  # print out statistics for the `crystalsys` split strategy
-# Create all nested (and non-nested) splits utilizing `crystalsys` with the outer 
+# Create all nested (and non-nested) splits utilizing `crystalsys` with the outer
 # split being leave-one-out and the inner splits being split into 5.
-mf.create_nested_splits('crystalsys', n_outer_splits=0, n_inner_splits=5, output_dir='./output/', verbose=True)
+mf.create_nested_splits(
+    "crystalsys",
+    n_outer_splits=0,
+    n_inner_splits=5,
+    output_dir="./output/",
+    verbose=True,
+)
 # Create a single leave-one-out split where Iron is held out from the dataset
-train_df, test_df = mf.create_loo_split('elements', 'Fe', output_dir='./output/', verbose=True)
+train_df, test_df = mf.create_loo_split(
+    "elements", "Fe", output_dir="./output/", verbose=True
+)
 # Create a train/validation/test split holding out elements for the test set and
 # space groups for the validation set
 train_df, val_df, test_df = mf.create_train_validation_test_splits(
-    'sgnum', 'elements', train_fraction=0.7, validation_fraction=0.1, test_fraction=0.2,
-    output_dir='./output/')
+    "sgnum",
+    "elements",
+    train_fraction=0.7,
+    validation_fraction=0.1,
+    test_fraction=0.2,
+    output_dir="./output/",
+)
 # Regenerate the train/validation/test split from its JSON file
-mf2 = MatFold.from_json(df, bulk_dict, './output/mf.sgnum-val_elements-test_0.7-0.1-0.2.json')
+mf2 = MatFold.from_json(
+    df, bulk_dict, "./output/mf.sgnum-val_elements-test_0.7-0.1-0.2.json"
+)
 ```
 
 ## Code Documentation
