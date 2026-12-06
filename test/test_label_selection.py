@@ -20,8 +20,30 @@ FRACTIONS = {"train_fraction": 0.6, "validation_fraction": 0.2, "test_fraction":
 TOLERANCE = 0.05
 
 METALS = [
-    "Li", "Na", "K", "Mg", "Ca", "Sr", "Ba", "Sc", "Y", "Ti", "Zr", "Hf",
-    "V", "Nb", "Ta", "Cr", "Mo", "W", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Li",
+    "Na",
+    "K",
+    "Mg",
+    "Ca",
+    "Sr",
+    "Ba",
+    "Sc",
+    "Y",
+    "Ti",
+    "Zr",
+    "Hf",
+    "V",
+    "Nb",
+    "Ta",
+    "Cr",
+    "Mo",
+    "W",
+    "Mn",
+    "Fe",
+    "Co",
+    "Ni",
+    "Cu",
+    "Zn",
 ]
 COORDS = [[0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0, 0], [0, 0.5, 0]]
 
@@ -71,8 +93,12 @@ def repo_mf(repo_data):
 def _split(mf, out_dir, split_type, **kwargs):
     """Split with `split_type` for validation and test; return the dfs and the summary."""
     train_df, val_df, test_df = mf.create_train_validation_test_splits(
-        split_type, split_type, **FRACTIONS, fraction_tolerance=TOLERANCE,
-        output_dir=str(out_dir), **kwargs,
+        split_type,
+        split_type,
+        **FRACTIONS,
+        fraction_tolerance=TOLERANCE,
+        output_dir=str(out_dir),
+        **kwargs,
     )
     (summary_path,) = out_dir.glob("*.summary.json")
     with open(summary_path) as f:
@@ -107,7 +133,9 @@ def test_oxides_no_leak_and_fractions(oxide_data, tmp_path, seed):
     test_labels = summary["test_set_labels"]
     assert _leaked(mf, pd.concat([train_df, val_df]), "elements", test_labels) == 0
     assert _leaked(mf, train_df, "elements", summary["validation_set_labels"]) == 0
-    assert abs(summary["test_fraction_actual"] - FRACTIONS["test_fraction"]) <= TOLERANCE
+    assert (
+        abs(summary["test_fraction_actual"] - FRACTIONS["test_fraction"]) <= TOLERANCE
+    )
     val_of_trainval = len(val_df) / (len(train_df) + len(val_df))
     assert abs(val_of_trainval - 0.25) <= TOLERANCE
 
@@ -148,12 +176,18 @@ def test_split_properties(request, monkeypatch, tmp_path, split_type, method, ke
         monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
         monkeypatch.setattr("MatFold.main._smallest_first_fill", lambda *args: (0, []))
         if split_type == "index":
-            data_name = "small_data"  # 1670 single-material labels exceed the search budget
+            data_name = (
+                "small_data"  # 1670 single-material labels exceed the search budget
+            )
     df, bulk = request.getfixturevalue(data_name)
     mf = MatFold(df, bulk)
     train_df, val_df, test_df = mf.create_train_validation_test_splits(
-        split_type, split_type, **fractions, fraction_tolerance=TOLERANCE,
-        keep_n_elements_in_train=keep_n, output_dir=str(tmp_path),
+        split_type,
+        split_type,
+        **fractions,
+        fraction_tolerance=TOLERANCE,
+        keep_n_elements_in_train=keep_n,
+        output_dir=str(tmp_path),
     )
     (summary_path,) = tmp_path.glob("*.summary.json")
     with open(summary_path) as f:
@@ -167,7 +201,9 @@ def test_split_properties(request, monkeypatch, tmp_path, split_type, method, ke
     assert summary["split_method_train_val"] == method
     assert _leaked(mf, trainval_df, split_type, test_labels, keep) == 0
     assert _leaked(mf, train_df, split_type, val_labels, keep) == 0
-    kept_with_test_label = _leaked(mf, trainval_df, split_type, test_labels) if keep else 0
+    kept_with_test_label = (
+        _leaked(mf, trainval_df, split_type, test_labels) if keep else 0
+    )
     assert summary["n_keep_n_elements_in_train_with_test_label"] == kept_with_test_label
     assert abs(len(test_df) / len(mf.df) - fractions["test_fraction"]) <= TOLERANCE
     val_target = fractions["validation_fraction"] / (1 - fractions["test_fraction"])
@@ -200,14 +236,18 @@ def test_search_when_fill_cannot_reach_n_test_min(oxide_data, tmp_path, monkeypa
     *_, summary = _split(mf, tmp_path, "elements", n_test_min=5)
     assert summary["split_method_trainval_test"] == "search"
     assert len(summary["test_set_labels"]) >= 5
-    assert abs(summary["test_fraction_actual"] - FRACTIONS["test_fraction"]) <= TOLERANCE
+    assert (
+        abs(summary["test_fraction_actual"] - FRACTIONS["test_fraction"]) <= TOLERANCE
+    )
 
 
 def test_keep_n_elements_count_in_summary(oxide_data, tmp_path):
     """Binaries kept in train may hold a test element; the summary counts them."""
     df, bulk = oxide_data
     mf = MatFold(df, bulk)
-    train_df, val_df, _, summary = _split(mf, tmp_path, "elements", keep_n_elements_in_train=2)
+    train_df, val_df, _, summary = _split(
+        mf, tmp_path, "elements", keep_n_elements_in_train=2
+    )
     trainval_df = pd.concat([train_df, val_df])
     n_kept = _leaked(mf, trainval_df, "elements", summary["test_set_labels"])
     assert n_kept > 0
@@ -219,7 +259,9 @@ def test_default_train_label_with_element_split(oxide_data, tmp_path):
     """A `default_train` element next to unchosen elements does not drop materials from the split."""
     df, bulk = oxide_data
     mf = MatFold(df, bulk)
-    train_df, val_df, test_df, summary = _split(mf, tmp_path, "elements", default_train=["O"])
+    train_df, val_df, test_df, summary = _split(
+        mf, tmp_path, "elements", default_train=["O"]
+    )
     assert len(train_df) + len(val_df) + len(test_df) == len(mf.df)
     assert "O" not in summary["test_set_labels"] + summary["validation_set_labels"]
 
@@ -230,9 +272,15 @@ def test_kept_materials_with_default_label_raise(repo_mf, tmp_path, parameter):
 
     9 binaries hold Co; without `keep_n_elements_in_train` the same split runs.
     """
-    with pytest.raises(ValueError, match=rf"9 materials kept .* `{parameter}` labels \['Co'\]"):
+    with pytest.raises(
+        ValueError, match=rf"9 materials kept .* `{parameter}` labels \['Co'\]"
+    ):
         repo_mf.create_train_validation_test_splits(
-            "elements", "elements", **FRACTIONS, keep_n_elements_in_train=2, **{parameter: ["Co"]},
+            "elements",
+            "elements",
+            **FRACTIONS,
+            keep_n_elements_in_train=2,
+            **{parameter: ["Co"]},
             output_dir=tmp_path,
         )
     assert list(tmp_path.iterdir()) == []
@@ -244,7 +292,11 @@ def test_kept_materials_with_default_label_raise(repo_mf, tmp_path, parameter):
 def test_kept_materials_without_default_label_pass(repo_mf, tmp_path):
     """A `default_test` label that only non-kept materials hold (V: no binary) does not raise."""
     repo_mf.create_train_validation_test_splits(
-        "elements", "elements", **FRACTIONS, keep_n_elements_in_train=2, default_test=["V"],
+        "elements",
+        "elements",
+        **FRACTIONS,
+        keep_n_elements_in_train=2,
+        default_test=["V"],
         output_dir=tmp_path,
     )
 
@@ -252,9 +304,18 @@ def test_kept_materials_without_default_label_pass(repo_mf, tmp_path):
 @pytest.mark.parametrize(
     "defaults, names",
     [
-        ({"default_train": ["Co"], "default_test": ["Co"]}, ("default_train", "default_test")),
-        ({"default_train": ["Co"], "default_validation": ["Co"]}, ("default_train", "default_validation")),
-        ({"default_validation": ["Co"], "default_test": ["Co"]}, ("default_validation", "default_test")),
+        (
+            {"default_train": ["Co"], "default_test": ["Co"]},
+            ("default_train", "default_test"),
+        ),
+        (
+            {"default_train": ["Co"], "default_validation": ["Co"]},
+            ("default_train", "default_validation"),
+        ),
+        (
+            {"default_validation": ["Co"], "default_test": ["Co"]},
+            ("default_validation", "default_test"),
+        ),
     ],
 )
 def test_overlapping_default_labels_raise(repo_mf, tmp_path, defaults, names):
@@ -287,12 +348,19 @@ def test_impossible_split_raises(repo_data, tmp_path, monkeypatch):
     mf = MatFold(df, bulk)
     with pytest.raises(ValueError, match="n_test_min"):
         mf.create_train_validation_test_splits(
-            "elements", "elements", **FRACTIONS, fraction_tolerance=0.001, n_test_min=10,
+            "elements",
+            "elements",
+            **FRACTIONS,
+            fraction_tolerance=0.001,
+            n_test_min=10,
             output_dir=str(tmp_path),
         )
     n_labels = len(mf.split_statistics("elements"))
     # Each greedy attempt counts once per label, plus its start and its result; the search once per check.
-    assert n_counts <= main.GREEDY_FILL_ATTEMPTS * (n_labels + 2) + main.SEARCH_CHECK_BUDGET
+    assert (
+        n_counts
+        <= main.GREEDY_FILL_ATTEMPTS * (n_labels + 2) + main.SEARCH_CHECK_BUDGET
+    )
 
 
 def test_search_budget_error(repo_data, tmp_path, monkeypatch):
@@ -310,7 +378,11 @@ def test_leak_check_raises():
     from MatFold.main import _check_no_label_leak
 
     train_df = pd.DataFrame(
-        {"elements": [["Li", "O"], ["Na"]], "sgnum": ["Fm-3m", "P1"], "nelements": [2, 1]}
+        {
+            "elements": [["Li", "O"], ["Na"]],
+            "sgnum": ["Fm-3m", "P1"],
+            "nelements": [2, 1],
+        }
     )
     with pytest.raises(ValueError, match="held-out elements"):
         _check_no_label_leak(train_df, "elements", ["O"], [])
@@ -337,8 +409,13 @@ def test_fraction_bounds_inclusive_at_both_ends(counts):
 
     coverage = _coverage("sgnum", ["A"] * counts[0] + ["B"] * counts[1], ["A", "B"])
     chosen, _ = _select_test_labels(
-        coverage, n_default_test=0, n_total=100, test_fraction=0.2, fraction_tolerance=0.05,
-        n_test_min=1, rng=np.random.default_rng(0),
+        coverage,
+        n_default_test=0,
+        n_total=100,
+        test_fraction=0.2,
+        fraction_tolerance=0.05,
+        n_test_min=1,
+        rng=np.random.default_rng(0),
     )
     assert chosen == [0]
 
@@ -367,8 +444,13 @@ def test_smallest_first_fill_finds_tight_single_label_split(monkeypatch, seed):
     monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 0)
     coverage = _small_and_big_labels()
     chosen, method = _select_test_labels(
-        coverage, n_default_test=0, n_total=1040, test_fraction=0.2, fraction_tolerance=0.05,
-        n_test_min=40, rng=np.random.default_rng(seed),
+        coverage,
+        n_default_test=0,
+        n_total=1040,
+        test_fraction=0.2,
+        fraction_tolerance=0.05,
+        n_test_min=40,
+        rng=np.random.default_rng(seed),
     )
     assert method == "smallest_first"
     assert len(chosen) == 43
@@ -384,11 +466,18 @@ def test_smallest_first_fill_detects_infeasible_split(monkeypatch):
     from MatFold.main import _select_test_labels
 
     monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
-    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 0)  # the search must not run
+    monkeypatch.setattr(
+        "MatFold.main.SEARCH_CHECK_BUDGET", 0
+    )  # the search must not run
     with pytest.raises(ValueError, match="No combination of split labels"):
         _select_test_labels(
-            _small_and_big_labels(), n_default_test=0, n_total=1040, test_fraction=0.2,
-            fraction_tolerance=0.05, n_test_min=45, rng=np.random.default_rng(0),
+            _small_and_big_labels(),
+            n_default_test=0,
+            n_total=1040,
+            test_fraction=0.2,
+            fraction_tolerance=0.05,
+            n_test_min=45,
+            rng=np.random.default_rng(0),
         )
 
 
@@ -403,12 +492,19 @@ def test_search_prunes_overshooting_combinations(monkeypatch):
 
     monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 1000)
     labels = [f"L{i}" for i in range(30)]
-    coverage = _coverage("elements", [[label] for label in labels for _ in range(15)], labels)
+    coverage = _coverage(
+        "elements", [[label] for label in labels for _ in range(15)], labels
+    )
     assert _search_test_labels(coverage, 2, 15, 25, list(range(30))) is None
     with pytest.raises(ValueError, match="No combination of split labels"):
         _select_test_labels(
-            coverage, n_default_test=0, n_total=450, test_fraction=20 / 450, fraction_tolerance=5 / 450,
-            n_test_min=2, rng=np.random.default_rng(0),
+            coverage,
+            n_default_test=0,
+            n_total=450,
+            test_fraction=20 / 450,
+            fraction_tolerance=5 / 450,
+            n_test_min=2,
+            rng=np.random.default_rng(0),
         )
 
 
@@ -421,7 +517,10 @@ def test_search_finds_first_combination_in_order(seed):
 
     rng = np.random.default_rng(seed)
     labels = [f"L{i}" for i in range(8)]
-    rows = [list(rng.choice(labels, size=rng.integers(1, 4), replace=False)) for _ in range(40)]
+    rows = [
+        list(rng.choice(labels, size=rng.integers(1, 4), replace=False))
+        for _ in range(40)
+    ]
     coverage = _coverage("elements", rows, labels)
     order = rng.permutation(8).tolist()
     lower, n_min = int(rng.integers(5, 20)), int(rng.integers(1, 4))
@@ -440,20 +539,36 @@ def test_search_finds_first_combination_in_order(seed):
 
 def test_absent_default_labels_warn(repo_mf, tmp_path):
     """`default_*` labels that no material holds warn; present ones don't."""
-    with pytest.warns(UserWarning, match=r"`default_test` labels \[225\] are not sgnum labels"):
+    with pytest.warns(
+        UserWarning, match=r"`default_test` labels \[225\] are not sgnum labels"
+    ):
         repo_mf.create_train_validation_test_splits(
-            "sgnum", "sgnum", **FRACTIONS, default_test=[225], output_dir=tmp_path,
+            "sgnum",
+            "sgnum",
+            **FRACTIONS,
+            default_test=[225],
+            output_dir=tmp_path,
         )
-    with pytest.warns(UserWarning, match=r"`default_train` labels \['Xx'\] are not elements or sgnum"):
+    with pytest.warns(
+        UserWarning, match=r"`default_train` labels \['Xx'\] are not elements or sgnum"
+    ):
         repo_mf.create_train_validation_test_splits(
-            "sgnum", "elements", **FRACTIONS, default_train=["Xx", "Fm-3m", "O"], output_dir=tmp_path,
+            "sgnum",
+            "elements",
+            **FRACTIONS,
+            default_train=["Xx", "Fm-3m", "O"],
+            output_dir=tmp_path,
         )
     import warnings
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         repo_mf.create_train_validation_test_splits(
-            "sgnum", "sgnum", **FRACTIONS, default_test=["Fm-3m"], output_dir=tmp_path,
+            "sgnum",
+            "sgnum",
+            **FRACTIONS,
+            default_test=["Fm-3m"],
+            output_dir=tmp_path,
         )
 
 
@@ -461,7 +576,9 @@ def test_keep_n_elements_validation_count_in_summary(oxide_data, tmp_path):
     """Binaries kept in train may hold a validation element; the summary counts them."""
     df, bulk = oxide_data
     mf = MatFold(df, bulk)
-    train_df, val_df, _, summary = _split(mf, tmp_path, "elements", keep_n_elements_in_train=2)
+    train_df, val_df, _, summary = _split(
+        mf, tmp_path, "elements", keep_n_elements_in_train=2
+    )
     n_kept = _leaked(mf, train_df, "elements", summary["validation_set_labels"])
     assert n_kept > 0
     assert summary["n_keep_n_elements_in_train_with_validation_label"] == n_kept

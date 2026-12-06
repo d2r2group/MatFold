@@ -72,7 +72,11 @@ class KFold:
     """
 
     def __init__(
-        self, n_splits: int = 5, *, shuffle: bool = False, random_state: int | None = None
+        self,
+        n_splits: int = 5,
+        *,
+        shuffle: bool = False,
+        random_state: int | None = None,
     ) -> None:
         """Initialize K-Fold cross-validation.
 
@@ -85,7 +89,9 @@ class KFold:
                 f"k-fold cross-validation requires an integer `n_splits` of at least 2, got {n_splits!r}."
             )
         if not shuffle and random_state is not None:
-            raise ValueError("Setting a `random_state` has no effect since `shuffle` is False.")
+            raise ValueError(
+                "Setting a `random_state` has no effect since `shuffle` is False."
+            )
         self.n_splits = int(n_splits)
         self.shuffle = shuffle
         self.random_state = random_state
@@ -144,7 +150,7 @@ def _check_split_dfs(
             "Error: Duplicate indices detected within individual dfs: ",
             duplicates,
         )
-    
+
     if len(sum(indices_list, [])) != len(set(sum(indices_list, []))):
         raise ValueError(
             "Error: Some indices in the sub dataframes overlap with each other.",
@@ -175,16 +181,23 @@ def _create_and_save_split_dfs(
     :param cols_to_keep: List of columns to keep in the splits.
     :param path_base: Path of the output files without the `.train.csv` / `.test.csv` ending. If `None`,
     no files are written.
-    :return: Tuple of train and test dataframes. Note that the returned dataframes will contain all columns regardless 
+    :return: Tuple of train and test dataframes. Note that the returned dataframes will contain all columns regardless
     of `cols_to_keep` (unlike the saved files which only contain the `cols_to_keep` columns).
     """
     # `list(...)`: the indices may be numpy arrays, for which `+` would add elementwise.
-    train_df = df.loc[sorted(list(train_indices) + list(default_train_indices)), :].copy()
+    train_df = df.loc[
+        sorted(list(train_indices) + list(default_train_indices)), :
+    ].copy()
     test_df = df.loc[sorted(list(test_indices) + list(default_test_indices)), :].copy()
     if path_base is not None:
-        train_df.loc[:, cols_to_keep].to_csv(f"{os.fspath(path_base)}.train.csv", header=True, index=False)
-        test_df.loc[:, cols_to_keep].to_csv(f"{os.fspath(path_base)}.test.csv", header=True, index=False)
+        train_df.loc[:, cols_to_keep].to_csv(
+            f"{os.fspath(path_base)}.train.csv", header=True, index=False
+        )
+        test_df.loc[:, cols_to_keep].to_csv(
+            f"{os.fspath(path_base)}.test.csv", header=True, index=False
+        )
     return train_df, test_df
+
 
 def _validate_train_validation_test_fractions(
     train_fraction: float | None,
@@ -203,9 +216,7 @@ def _validate_train_validation_test_fractions(
     :return: Tuple of validated/completed train, validation and test fractions.
     """
     if test_fraction is None:
-        raise ValueError(
-            "Error: `test_fraction` needs to be defined."
-        )
+        raise ValueError("Error: `test_fraction` needs to be defined.")
     if validation_fraction is None and train_fraction is None:
         validation_fraction = 0.0
         train_fraction = 1.0 - test_fraction - validation_fraction

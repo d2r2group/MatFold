@@ -59,7 +59,9 @@ def _with_structure_column(cifs, data):
     """Copy of `data` with a `structure` column of pymatgen `Structure`s (one object per bulk ID)."""
     structures = {sid: Structure.from_dict(d) for sid, d in cifs.items()}
     df = data.copy()
-    df["structure"] = pd.Series([structures[s] for s in _structure_ids(df)], index=df.index, dtype=object)
+    df["structure"] = pd.Series(
+        [structures[s] for s in _structure_ids(df)], index=df.index, dtype=object
+    )
     return df
 
 
@@ -89,10 +91,14 @@ def test_split_dataframes_hold_original_objects(small_test_data, tmp_path):
     pytest.importorskip("ase")
     cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
-    df["atoms"] = pd.Series([_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object)
+    df["atoms"] = pd.Series(
+        [_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object
+    )
     mf = MatFold(df, cifs)
 
-    returned = mf.create_train_validation_test_splits(**SPLIT_KWARGS, output_dir=str(tmp_path))
+    returned = mf.create_train_validation_test_splits(
+        **SPLIT_KWARGS, output_dir=str(tmp_path)
+    )
     assert sum(len(x) for x in returned) == len(df)
     for returned_df in returned:
         _assert_holds_original_objects(returned_df, df, ["structure", "atoms"])
@@ -119,7 +125,9 @@ def test_structure_checksum_stable_and_exact(small_test_data):
     assert _checksum(df, cifs) == checksum
 
     round_trip = df.copy()
-    round_trip["structure"] = [Structure.from_dict(s.as_dict()) for s in df["structure"]]
+    round_trip["structure"] = [
+        Structure.from_dict(s.as_dict()) for s in df["structure"]
+    ]
     assert _checksum(round_trip, cifs) == checksum
 
     moved = df.copy()
@@ -152,7 +160,9 @@ def test_numpy_array_checksum(small_test_data):
     """Numpy array cells are hashed by dtype, shape and data."""
     cifs, data = small_test_data
     df = data.copy()
-    df["array"] = pd.Series([np.arange(3.0) + i for i in range(len(df))], index=df.index, dtype=object)
+    df["array"] = pd.Series(
+        [np.arange(3.0) + i for i in range(len(df))], index=df.index, dtype=object
+    )
     checksum = _checksum(df, cifs)
     df.at[0, "array"] = np.arange(3.0) + 1e-12
     assert _checksum(df, cifs) != checksum
@@ -166,13 +176,17 @@ def test_plain_columns_checksum_unchanged(test_data):
 
     cifs, data = test_data
     expected = int(
-        hashlib.md5(np.array(pd.util.hash_pandas_object(data, index=True).values).tobytes()).hexdigest(),
+        hashlib.md5(
+            np.array(pd.util.hash_pandas_object(data, index=True).values).tobytes()
+        ).hexdigest(),
         16,
     )
     assert _checksum(data, cifs) == expected
 
 
-@pytest.mark.parametrize("bad_cell", [[1, 2], {"a": 1}, np.array([object()], dtype=object)])
+@pytest.mark.parametrize(
+    "bad_cell", [[1, 2], {"a": 1}, np.array([object()], dtype=object)]
+)
 def test_unsupported_unhashable_cell_raises(test_data, bad_cell):
     """An unhashable cell of an unsupported type raises a `ValueError` naming the column."""
     cifs, data = test_data
@@ -189,8 +203,12 @@ def test_checksum_equal_in_init_and_from_json(small_test_data, tmp_path):
     pytest.importorskip("ase")
     cifs, data = small_test_data
     df = _with_structure_column(cifs, data)
-    df["atoms"] = pd.Series([_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object)
-    MatFold(df, cifs).create_train_validation_test_splits(**SPLIT_KWARGS, output_dir=str(tmp_path))
+    df["atoms"] = pd.Series(
+        [_to_atoms(s) for s in df["structure"]], index=df.index, dtype=object
+    )
+    MatFold(df, cifs).create_train_validation_test_splits(
+        **SPLIT_KWARGS, output_dir=str(tmp_path)
+    )
     MatFold.from_json(df, cifs, str(tmp_path / SPLIT_JSON), create_splits=False)
 
     moved = df.copy()
@@ -203,8 +221,18 @@ def test_checksum_equal_in_init_and_from_json(small_test_data, tmp_path):
 
 # --- `bulk_dict` value forms ---
 
-LABEL_COLUMNS = ["structureid", "composition", "chemsys", "sgnum", "pointgroup", "crystalsys",
-                 "elements", "nelements", "periodictablerows", "periodictablegroups"]
+LABEL_COLUMNS = [
+    "structureid",
+    "composition",
+    "chemsys",
+    "sgnum",
+    "pointgroup",
+    "crystalsys",
+    "elements",
+    "nelements",
+    "periodictablerows",
+    "periodictablegroups",
+]
 
 
 def _bulk_dict_forms(cifs):
@@ -243,7 +271,8 @@ def test_from_json_accepts_other_bulk_dict_form(test_data, tmp_path, written_wit
     written_dir = tmp_path / "written"
     written_dir.mkdir()
     MatFold(data, forms[written_with]).create_train_validation_test_splits(
-        **SPLIT_KWARGS, output_dir=str(written_dir),
+        **SPLIT_KWARGS,
+        output_dir=str(written_dir),
     )
     expected = _files(written_dir)
     for name, bulk_dict in forms.items():
@@ -251,8 +280,9 @@ def test_from_json_accepts_other_bulk_dict_form(test_data, tmp_path, written_wit
             continue
         out_dir = tmp_path / name
         out_dir.mkdir()
-        MatFold.from_json(data, bulk_dict, str(written_dir / SPLIT_JSON),
-                          output_dir=str(out_dir))
+        MatFold.from_json(
+            data, bulk_dict, str(written_dir / SPLIT_JSON), output_dir=str(out_dir)
+        )
         assert _files(out_dir) == expected
 
 
@@ -284,7 +314,9 @@ def test_nested_as_dict_objects_checksum(small_test_data):
     from MatFold.main import _df_checksum
 
     def with_magmoms(z):
-        structure = Structure(Lattice.cubic(3.0), ["Fe", "Fe"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+        structure = Structure(
+            Lattice.cubic(3.0), ["Fe", "Fe"], [[0, 0, 0], [0.5, 0.5, 0.5]]
+        )
         structure.add_site_property("magmom", [Magmom([0, 0, z]), Magmom([0, 0, -z])])
         return pd.DataFrame({"structure": pd.Series([structure], dtype=object)})
 
@@ -317,14 +349,20 @@ def test_atoms_without_3d_cell_raises():
 
     with pytest.raises(ValueError, match="without a 3D cell"):
         _to_structure(_FakeAtoms(np.zeros((3, 3))), "molecule")
-    assert _to_structure(_FakeAtoms(np.eye(3) * 3.0), "box").lattice.volume == pytest.approx(27.0)
+    assert _to_structure(
+        _FakeAtoms(np.eye(3) * 3.0), "box"
+    ).lattice.volume == pytest.approx(27.0)
 
 
 def test_bulk_dict_checksum_separates_keys():
     """Key sets that concatenate to the same string differ; non-string keys raise."""
     from MatFold.main import _bulk_dict_checksum
 
-    assert _bulk_dict_checksum({"ab": 0, "c": 0}) != _bulk_dict_checksum({"a": 0, "bc": 0})
-    assert _bulk_dict_checksum({"a": 0, "b": 1}) == _bulk_dict_checksum({"b": 2, "a": 3})
+    assert _bulk_dict_checksum({"ab": 0, "c": 0}) != _bulk_dict_checksum(
+        {"a": 0, "bc": 0}
+    )
+    assert _bulk_dict_checksum({"a": 0, "b": 1}) == _bulk_dict_checksum(
+        {"b": 2, "a": 3}
+    )
     with pytest.raises(ValueError, match="keys must be strings.*`int`"):
         _bulk_dict_checksum({"a": 0, 1: 0})

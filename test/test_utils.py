@@ -30,10 +30,17 @@ def load_sgnum_test_data():
     data = pd.read_csv(TEST_DIR / "test_sgnum.csv", header=0)
     return cifs, data
 
+
 def test_validate_inputs(load_sgnum_test_data):
     """Test the _validate_inputs function by checking if it raises ValueError for invalid inputs."""
     cifs, data = load_sgnum_test_data
-    mfc = MatFold(data, cifs, return_frac=1, keep_splitlabel_cols=False, always_include_n_elements=None)
+    mfc = MatFold(
+        data,
+        cifs,
+        return_frac=1,
+        keep_splitlabel_cols=False,
+        always_include_n_elements=None,
+    )
     with pytest.raises(ValueError):
         _validate_inputs(None, None, None, "spgnum", None)
     for limit in [0.0, 1.0, -0.5, 1.5]:
@@ -44,10 +51,13 @@ def test_validate_inputs(load_sgnum_test_data):
     for split_type in VALID_SPLIT_TYPES.keys():
         _validate_inputs(mfc.df, 0.5, 0.5, split_type, None)
     _validate_inputs(mfc.df, 0.5, 0.5, "sgnum", [1])
-    with pytest.raises(ValueError, match="greater than or equal to `fraction_lower_limit`"):
+    with pytest.raises(
+        ValueError, match="greater than or equal to `fraction_lower_limit`"
+    ):
         _validate_inputs(mfc.df, 0.2, 0.3, "sgnum", None)
     with pytest.raises(ValueError):
-            _validate_inputs(mfc.df, 0.5, 0.5, "spgnum", [4])
+        _validate_inputs(mfc.df, 0.5, 0.5, "spgnum", [4])
+
 
 def test_check_split_indices_passed():
     """Test the _check_split_indices_passed function."""
@@ -62,6 +72,7 @@ def test_check_split_indices_passed():
     with pytest.warns(UserWarning, match="smaller than test set size"):
         assert not _check_split_indices_passed([0], [1, 2, 3, 4], 0.3)
 
+
 def test_validate_train_validation_test_fractions():
     """Test the _validate_train_validation_test_fractions function."""
     with pytest.raises(ValueError):
@@ -75,7 +86,9 @@ def test_validate_train_validation_test_fractions():
     with pytest.raises(ValueError):
         _validate_train_validation_test_fractions(0.5, 0.3, 0.19)
     # Train omitted: the rest after validation and test.
-    assert _validate_train_validation_test_fractions(None, 0.5, 0.1) == pytest.approx((0.4, 0.5, 0.1))
+    assert _validate_train_validation_test_fractions(None, 0.5, 0.1) == pytest.approx(
+        (0.4, 0.5, 0.1)
+    )
     with pytest.raises(ValueError):
         _validate_train_validation_test_fractions(None, 0.5, 0.5)
     for fraction in [0.0, 1.0, -0.5, 1.5, 0.5]:
@@ -94,44 +107,110 @@ def test_validate_train_validation_test_fractions():
         with pytest.raises(ValueError):
             _validate_train_validation_test_fractions(fraction, 0.1, fraction)
 
+
 def test_create_and_save_split_dfs(load_sgnum_test_data, tmp_path):
     """`_create_and_save_split_dfs` writes `<path_base>.train.csv` and `.test.csv` with the `cols_to_keep`."""
     cifs, data = load_sgnum_test_data
-    mfc = MatFold(data, cifs, return_frac=1, keep_splitlabel_cols=False, always_include_n_elements=None)
+    mfc = MatFold(
+        data,
+        cifs,
+        return_frac=1,
+        keep_splitlabel_cols=False,
+        always_include_n_elements=None,
+    )
     path_base = tmp_path / "testdfs"
     cols_to_keep = ["mpid", "sgnum_col"]
-    traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], [16, 17, 18], [2, 3], [14, 15], cols_to_keep, path_base)
+    traindf, testdf = _create_and_save_split_dfs(
+        mfc.df,
+        [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        [16, 17, 18],
+        [2, 3],
+        [14, 15],
+        cols_to_keep,
+        path_base,
+    )
     assert len(mfc.df.index) == len(traindf.index) + len(testdf.index)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["testdfs.test.csv", "testdfs.train.csv"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "testdfs.test.csv",
+        "testdfs.train.csv",
+    ]
     # Check saved files contain same information as the returned DataFrames (for cols_to_keep)
     traindf_file = pd.read_csv(tmp_path / "testdfs.train.csv", header=0)
     testdf_file = pd.read_csv(tmp_path / "testdfs.test.csv", header=0)
     assert traindf.loc[:, cols_to_keep].reset_index(drop=True).equals(traindf_file)
     assert testdf.loc[:, cols_to_keep].reset_index(drop=True).equals(testdf_file)
 
+
 def test_check_split_dfs(load_sgnum_test_data):
     """Test the _check_split_dfs function by checking if it raises ValueError for invalid DataFrames."""
     cifs, data = load_sgnum_test_data
-    mfc = MatFold(data, cifs, return_frac=1, keep_splitlabel_cols=False, always_include_n_elements=None)
+    mfc = MatFold(
+        data,
+        cifs,
+        return_frac=1,
+        keep_splitlabel_cols=False,
+        always_include_n_elements=None,
+    )
     cols_to_keep = ["mpid", "sgnum_col"]
     # Check ValueError for case where the sum of the dfs is not equal to the original DataFrame
     with pytest.raises(ValueError):
-        traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11], [16, 17, 18], [2, 3], [14, 15], cols_to_keep, None)
+        traindf, testdf = _create_and_save_split_dfs(
+            mfc.df,
+            [0, 1, 4, 5, 6, 7, 8, 9, 10, 11],
+            [16, 17, 18],
+            [2, 3],
+            [14, 15],
+            cols_to_keep,
+            None,
+        )
         _check_split_dfs(mfc.df, [traindf, testdf])
     # Check ValueError for case where the either DataFrame has overlapping indices in themselves
     with pytest.raises(ValueError):
-        traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12], [16, 17, 18], [2, 3], [14, 15], cols_to_keep, None)
+        traindf, testdf = _create_and_save_split_dfs(
+            mfc.df,
+            [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12],
+            [16, 17, 18],
+            [2, 3],
+            [14, 15],
+            cols_to_keep,
+            None,
+        )
         _check_split_dfs(mfc.df, [traindf, testdf])
     with pytest.raises(ValueError):
-        traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12], [16, 17, 18], [2, 3, 3], [14, 15], cols_to_keep, None)
+        traindf, testdf = _create_and_save_split_dfs(
+            mfc.df,
+            [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            [16, 17, 18],
+            [2, 3, 3],
+            [14, 15],
+            cols_to_keep,
+            None,
+        )
         _check_split_dfs(mfc.df, [traindf, testdf])
     # Check that there is no overlapping splits in the subsets
     with pytest.raises(ValueError):
-        traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16], [16, 17, 18], [2, 3], [14, 15], cols_to_keep, None)
+        traindf, testdf = _create_and_save_split_dfs(
+            mfc.df,
+            [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16],
+            [16, 17, 18],
+            [2, 3],
+            [14, 15],
+            cols_to_keep,
+            None,
+        )
         _check_split_dfs(mfc.df, [traindf, testdf])
     # Check valid case
-    traindf, testdf = _create_and_save_split_dfs(mfc.df, [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], [16, 17, 18], [2, 3], [14, 15], cols_to_keep, None)
+    traindf, testdf = _create_and_save_split_dfs(
+        mfc.df,
+        [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        [16, 17, 18],
+        [2, 3],
+        [14, 15],
+        cols_to_keep,
+        None,
+    )
     _check_split_dfs(mfc.df, [traindf, testdf])
+
 
 def test_kfold():
     """Test the KFold class by checking if it creates the correct number of splits with no overlap."""
@@ -147,15 +226,37 @@ def test_kfold():
 @pytest.mark.parametrize(
     "n_samples, n_splits, seed, expected",
     [
-        (7, 3, 0, [([0, 3, 4, 5], [1, 2, 6]), ([1, 2, 4, 5, 6], [0, 3]), ([0, 1, 2, 3, 6], [4, 5])]),
         (
-            10, 4, 42,
+            7,
+            3,
+            0,
             [
-                ([0, 2, 3, 4, 6, 7, 9], [1, 5, 8]), ([1, 3, 4, 5, 6, 8, 9], [0, 2, 7]),
-                ([0, 1, 2, 3, 5, 6, 7, 8], [4, 9]), ([0, 1, 2, 4, 5, 7, 8, 9], [3, 6]),
+                ([0, 3, 4, 5], [1, 2, 6]),
+                ([1, 2, 4, 5, 6], [0, 3]),
+                ([0, 1, 2, 3, 6], [4, 5]),
             ],
         ),
-        (7, 3, None, [([3, 4, 5, 6], [0, 1, 2]), ([0, 1, 2, 5, 6], [3, 4]), ([0, 1, 2, 3, 4], [5, 6])]),
+        (
+            10,
+            4,
+            42,
+            [
+                ([0, 2, 3, 4, 6, 7, 9], [1, 5, 8]),
+                ([1, 3, 4, 5, 6, 8, 9], [0, 2, 7]),
+                ([0, 1, 2, 3, 5, 6, 7, 8], [4, 9]),
+                ([0, 1, 2, 4, 5, 7, 8, 9], [3, 6]),
+            ],
+        ),
+        (
+            7,
+            3,
+            None,
+            [
+                ([3, 4, 5, 6], [0, 1, 2]),
+                ([0, 1, 2, 5, 6], [3, 4]),
+                ([0, 1, 2, 3, 4], [5, 6]),
+            ],
+        ),
     ],
 )
 def test_kfold_golden(n_samples, n_splits, seed, expected):
@@ -164,7 +265,10 @@ def test_kfold_golden(n_samples, n_splits, seed, expected):
     `seed=None` means no shuffle.
     """
     kf = KFold(n_splits=n_splits, shuffle=seed is not None, random_state=seed)
-    folds = [(train.tolist(), test.tolist()) for train, test in kf.split(list(range(n_samples)))]
+    folds = [
+        (train.tolist(), test.tolist())
+        for train, test in kf.split(list(range(n_samples)))
+    ]
     assert folds == expected
 
 
@@ -183,6 +287,9 @@ def test_canonical_split_type():
     """Aliases, with any underscores, map to their split type; unknown types raise."""
     assert _canonical_split_type("space_group_number") == "sgnum"
     assert _canonical_split_type("pg") == "pointgroup"
-    assert all(_canonical_split_type(alias) == split_type for alias, split_type in VALID_SPLIT_TYPES.items())
+    assert all(
+        _canonical_split_type(alias) == split_type
+        for alias, split_type in VALID_SPLIT_TYPES.items()
+    )
     with pytest.raises(ValueError, match="`split_type` must be one of"):
         _canonical_split_type("spgnum")
