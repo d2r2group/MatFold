@@ -56,12 +56,13 @@ def test_cifs_to_dict_same_name_different_case_raises(tmp_path, monkeypatch):
     """Two files that differ only in the case of `.cif` would share a key, so they raise.
 
     The listing is stubbed, since a case-insensitive file system cannot hold both files.
+    Only `a.CIF` exists on disk: it sorts first, so it is the one read before the clash.
     """
     import shutil
 
     import MatFold.data as data_module
 
-    shutil.copy(TEST_DIR / "struc1.cif", tmp_path / "a.cif")
+    shutil.copy(TEST_DIR / "struc1.cif", tmp_path / "a.CIF")
     monkeypatch.setattr(data_module.os, "listdir", lambda _: ["a.cif", "a.CIF"])
     with pytest.raises(ValueError, match="several cif files named `a`"):
         cifs_to_dict(tmp_path)
