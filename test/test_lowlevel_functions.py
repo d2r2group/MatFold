@@ -1,5 +1,6 @@
 """Test cases for low-level functions in MatFold package."""
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -7,29 +8,29 @@ import pytest
 from MatFold import MatFold
 from MatFold.main import _get_unique_split_possibilities, _get_split_set_indices, _get_train_test_indices
 
-TEST_DIR = "test/"
+TEST_DIR = Path(__file__).parent
 
 @pytest.fixture
 def load_sgnum_test_data():
     """Load sgnum test data from JSON and CSV files and set up test output directory."""
-    with open(TEST_DIR + "test_sgnum.json", "r") as fp:
+    with open(TEST_DIR / "test_sgnum.json", "r") as fp:
         cifs = json.load(fp)
-    data = pd.read_csv(TEST_DIR + "test_sgnum.csv", header=0)
+    data = pd.read_csv(TEST_DIR / "test_sgnum.csv", header=0)
     # mpids = set(data["mpid"].tolist())
     # cifs_selected = {key: value for key, value in cifs.items() if key in mpids}
-    # with open(TEST_DIR + "test_sgnum.json", "w") as fp:
+    # with open(TEST_DIR / "test_sgnum.json", "w") as fp:
     #     json.dump(cifs_selected, fp)
     return cifs, data
 
 @pytest.fixture
 def load_elements_test_data():
     """Load elements test data from JSON and CSV files and set up test output directory."""
-    with open(TEST_DIR + "test_elements.json", "r") as fp:
+    with open(TEST_DIR / "test_elements.json", "r") as fp:
         cifs = json.load(fp)
-    data = pd.read_csv(TEST_DIR + "test_elements.csv", header=0)
+    data = pd.read_csv(TEST_DIR / "test_elements.csv", header=0)
     # mpids = set(data["mpid"].tolist())
     # cifs_selected = {key: value for key, value in cifs.items() if key in mpids}
-    # with open(TEST_DIR + "test_elements.json", "w") as fp:
+    # with open(TEST_DIR / "test_elements.json", "w") as fp:
     #     json.dump(cifs_selected, fp)
     return cifs, data
 

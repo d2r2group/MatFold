@@ -6,6 +6,7 @@ DataFrames. The ASE cases are skipped when `ase` is not installed.
 """
 
 import json
+from pathlib import Path
 import os
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from pymatgen.core import Structure
 
 from MatFold import MatFold
 
-TEST_DIR = "test/"
+TEST_DIR = Path(__file__).parent
 SPLIT_JSON = "mf.index-val_chemsys-test_0.6-0.2-0.2.json"
 SPLIT_KWARGS = {
     "split_type_validation": "index",
@@ -31,9 +32,9 @@ SPLIT_KWARGS = {
 @pytest.fixture(scope="module")
 def test_data():
     """`bulk_dict` (as `as_dict()` dictionaries) and `df` of `test/test.json` and `test/test.csv`."""
-    with open(TEST_DIR + "test.json") as fp:
+    with open(TEST_DIR / "test.json") as fp:
         cifs = json.load(fp)
-    return cifs, pd.read_csv(TEST_DIR + "test.csv", header=None)
+    return cifs, pd.read_csv(TEST_DIR / "test.csv", header=None)
 
 
 def _structure_ids(df):
@@ -268,7 +269,7 @@ def test_import_does_not_import_ase():
     """`import MatFold` does not import `ase` (checked in a fresh interpreter)."""
     result = subprocess.run(
         [sys.executable, "-c", "import sys, MatFold; assert 'ase' not in sys.modules"],
-        env={**os.environ, "PYTHONPATH": "src"},
+        env={**os.environ, "PYTHONPATH": str(TEST_DIR.parent / "src")},
         capture_output=True,
         text=True,
     )

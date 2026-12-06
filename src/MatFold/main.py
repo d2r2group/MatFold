@@ -7,14 +7,13 @@ and analyzing model performance across different materials categories.
 from __future__ import annotations
 import copy
 import hashlib
-import inspect
 import json
 import math
+import numbers
 import os
 import re
 import warnings
 from importlib.metadata import PackageNotFoundError, version
-from types import FrameType
 from typing import Any
 
 import numpy as np
@@ -23,8 +22,15 @@ from pymatgen.core import IStructure, Lattice, Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from ._version import __version__
-from .utils import KFold, _check_split_dfs, _create_and_save_split_dfs, _validate_train_validation_test_fractions, \
-    _validate_inputs, _check_split_indices_passed, VALID_SPLIT_TYPES
+from .utils import (
+    KFold,
+    _canonical_split_type,
+    _check_split_dfs,
+    _check_split_indices_passed,
+    _create_and_save_split_dfs,
+    _validate_inputs,
+    _validate_train_validation_test_fractions,
+)
 
 # Test-label selection (`_select_test_labels`): greedy fill attempts, each on a fresh shuffle,
 # before the combination search; and the number of label sets the search may check.
@@ -35,6 +41,14 @@ SEARCH_CHECK_BUDGET = 100_000
 _COUNT_BOUND_EPS = 1e-6
 # Split types whose materials carry several labels (a material goes to test if any is held out).
 MULTI_LABEL_SPLIT_TYPES = ("elements", "periodictablerows", "periodictablegroups")
+# Label columns that `MatFold` adds to `df` (kept in the splits with `keep_splitlabel_cols=True`).
+SPLIT_LABEL_COLUMNS = (
+    "structureid", "composition", "chemsys", "sgnum", "pointgroup", "crystalsys", "elements",
+    "nelements", "periodictablerows", "periodictablegroups",
+)
+# Symmetry tolerance (in Å) of pymatgen's `SpacegroupAnalyzer`, which determines the `sgnum`,
+# `pointgroup` and `crystalsys` labels.
+SYMPREC = 0.1
 # Number of set bits of each byte value, to count materials in packed bit rows.
 _POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.int64)
 # JSONs written by earlier versions (global RNG, naive branch) may not reproduce their splits.
@@ -68,6 +82,25 @@ def _version_tuple(version_str: str) -> tuple[int, ...]:
 _ASE_LIKE_METHODS = ("get_cell", "get_chemical_symbols", "get_scaled_positions", "get_pbc")
 # Keys of `as_dict()` output that name the class or library version, not the data.
 _AS_DICT_META_KEYS = ("@module", "@class", "@version")
+
+
+def _as_list(value: Any) -> list:
+    """Return `value` as a new list: `[]` for `None`, `[value]` for a single int or str."""
+    if value is None:
+        return []
+    if isinstance(value, (numbers.Integral, str)):
+        return [value]
+    return list(value)
+
+
+def _kept_indices(df: pd.DataFrame, keep_n_elements_in_train: list[int]) -> list:
+    """Return the indices of the materials of `df` with a number of elements in `keep_n_elements_in_train`."""
+    return list(df[df["nelements"].isin(keep_n_elements_in_train)].index)
+
+
+def _split_path(output_dir: str | os.PathLike, write_base_str: str, *parts: Any) -> str:
+    """Return the path `<output_dir>/<write_base_str>.<part>.<part>...` of a split output file."""
+    return os.path.join(output_dir, ".".join([write_base_str, *map(str, parts)]))
 
 
 def _is_ase_like(obj: Any) -> bool:
@@ -268,18 +301,22 @@ class MatFold:
     """A class for handling materials data and creating cross-validation splits.
 
     This class provides functionality for processing materials data and creating
-    various types of cross-validation splits based on the following criteria 
+    various types of cross-validation splits based on the following criteria
     (strings may also contain underscores at any point, e.g. `chemical_system`):
     - `index` (or `random`)
     - `structureid` (or `structure`)
     - `composition` (or `comp`)
     - `chemsys` (or `chemicalsystem`)
-    - `sgnum` (or `spacegroup`, `spacegroupnumber`)
-    - `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`)
+    - `sgnum` (or `spacegroup`, `spacegroupnumber`): the space group symbol (e.g. `Fm-3m`), despite the name
+    - `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`, `pointgroupnumber`): the point group symbol
+      (e.g. `m-3m`)
     - `crystalsys` (or `crystalsystem`)
     - `elements` (or `elems`)
     - `periodictablerows` (or `ptrows`)
     - `periodictablegroups` (or `ptgroups`)
+
+    The symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) come from pymatgen's
+    `SpacegroupAnalyzer` with `symprec=SYMPREC` (0.1 Å).
     """
 
     def __init__(
@@ -305,7 +342,8 @@ class MatFold:
         values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure` from its cell, symbols and
         scaled positions; `ase` itself is not imported; its cell must have a nonzero volume) or a
         `Structure.as_dict()` dictionary. The keys must be strings.
-        :param return_frac: The fraction of the df dataset that is utilized during splitting.
+        :param return_frac: The fraction of the unique bulk structures (`structureid`s, not rows) of `df`
+        that is utilized during splitting, drawn at random with `seed`; all rows of a kept structure are kept.
         Must be larger than 0.0 and equal/less than 1.0 (=100%), and select at least one structure.
         :param always_include_n_elements: A list of number of elements for which the corresponding materials are
         always to be included in the dataset (for cases where `return_frac` < 1.0).
@@ -331,20 +369,21 @@ class MatFold:
                 "Error: The index of `df` has duplicate values; MatFold identifies rows by index. "
                 "Use e.g. `df.reset_index(drop=True)`.",
             )
-        frame = inspect.currentframe()
-        if frame is None:
-            raise RuntimeError("Could not get current frame")
-        keys, _, _, values = inspect.getargvalues(frame)
         self.serialized: dict = {"MatFold": f"v{__version__}"}
         for library in RECORDED_LIBRARIES:
             self.serialized[library] = _installed_version(library)
         if write_data_checksums:
             self.serialized["data_checksums"] = [_df_checksum(df), _bulk_dict_checksum(bulk_dict)]
-        serialized_init: dict = {}
-        for key in keys:
-            if key not in ["self", "df", "bulk_dict"]:
-                serialized_init[key] = copy.deepcopy(values[key])
-        self.serialized["__init__"] = serialized_init
+        # Every parameter but `df` and `bulk_dict`, as passed (copies, so later changes to the
+        # caller's objects don't reach the JSON).
+        self.serialized["__init__"] = copy.deepcopy({
+            "return_frac": return_frac,
+            "always_include_n_elements": always_include_n_elements,
+            "cols_to_keep": cols_to_keep,
+            "keep_splitlabel_cols": keep_splitlabel_cols,
+            "write_data_checksums": write_data_checksums,
+            "seed": seed,
+        })
         # `from_json` turns this off so that regenerating splits leaves its source JSON untouched.
         self._write_split_json = True
 
@@ -355,15 +394,8 @@ class MatFold:
                 "Error: `return_frac` needs to be greater than 0.0 and less or equal to 1.0",
             )
 
-        if always_include_n_elements is None:
-            always_include_n_elements = []
-        elif isinstance(always_include_n_elements, int):
-            always_include_n_elements = [always_include_n_elements]
-
-        if cols_to_keep is None:
-            self.cols_to_keep = list(df.columns)
-        else:
-            self.cols_to_keep = list(cols_to_keep)
+        always_include_n_elements = _as_list(always_include_n_elements)
+        self.cols_to_keep = list(df.columns) if cols_to_keep is None else list(cols_to_keep)
 
         self.df = df.copy()
         if len(str(self.df.iloc[0, 0]).split(":")) <= 2:
@@ -385,7 +417,7 @@ class MatFold:
         }
 
         space_groups = {
-            id_: SpacegroupAnalyzer(structures[id_], 0.1) for id_ in unique_structures
+            id_: SpacegroupAnalyzer(structures[id_], symprec=SYMPREC) for id_ in unique_structures
         }
 
         self.df["composition"] = [
@@ -434,12 +466,7 @@ class MatFold:
         ]
 
         if keep_splitlabel_cols:
-            self.cols_to_keep.extend(
-                col for col in ["structureid", "composition", "chemsys", "sgnum",
-                                "pointgroup", "crystalsys", "elements", "nelements",
-                                "periodictablerows", "periodictablegroups"]
-                if col not in self.cols_to_keep
-            )
+            self.cols_to_keep.extend(col for col in SPLIT_LABEL_COLUMNS if col not in self.cols_to_keep)
 
         if return_frac < 1.0:
             if len(always_include_n_elements) > 0:
@@ -541,7 +568,7 @@ class MatFold:
         :param create_splits: Whether to create splits with the same json settings. The split CSVs and
         summary are written; the split JSON is not, so `json_file` is never overwritten.
         :param enforce_checksums: If `True`, checksums of the provided `df` and `bulk_dict` are
-        compared to the checksums stored in the json_file. If they do not match, a error is raised;
+        compared to the checksums stored in the json_file. If they do not match, an error is raised;
         a JSON written before MatFold v2.0.0 always fails the `bulk_dict` check, since v2.0.0
         changed that checksum.
         If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is
@@ -633,8 +660,7 @@ class MatFold:
         :return: Dictionary with keys of unique split labels (of the label's own type, e.g. `int`
         for `index`), sorted, and the fraction of materials holding each label in the entire dataset.
         """
-        _validate_inputs(None, None, None, split_type, None)
-        split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
+        split_type = _canonical_split_type(split_type)
         labels = self.df[split_type]
         if split_type in MULTI_LABEL_SPLIT_TYPES:
             # Count each label once per material.
@@ -701,6 +727,7 @@ class MatFold:
         :param default_train: List of split labels which are put in the train set by default.
         :param default_validation: List of split labels which are put in the validation set by default.
         :param default_test: List of split labels which are put in the test set by default.
+        Each `default_*` parameter also accepts a single label instead of a list.
         A `ValueError` is raised if a label is in more than one of `default_train`, `default_validation`
         and `default_test`, or if a material kept in train by `keep_n_elements_in_train` holds a
         `default_validation` or `default_test` label. A `UserWarning` is issued for `default_*` labels
@@ -724,29 +751,16 @@ class MatFold:
         """
         if output_dir is None:
             output_dir = os.getcwd()
-        if default_train is None:
-            default_train = []
-        if default_validation is None:
-            default_validation = []
-        if default_test is None:
-            default_test = []
-        
-        if keep_n_elements_in_train is None:
-            keep_n_elements_in_train = []
-        elif isinstance(keep_n_elements_in_train, int):
-            keep_n_elements_in_train = [keep_n_elements_in_train]
+        default_train = _as_list(default_train)
+        default_validation = _as_list(default_validation)
+        default_test = _as_list(default_test)
+        keep_n_elements_in_train = _as_list(keep_n_elements_in_train)
 
         for st in [split_type_validation, split_type_test]:
-            _validate_inputs(
-                self.df,
-                None,
-                None,
-                st,
-                keep_n_elements_in_train,
-            )
-        split_type_validation = VALID_SPLIT_TYPES[split_type_validation.replace("_", "")]
-        split_type_test = VALID_SPLIT_TYPES[split_type_test.replace("_", "")]
-        
+            _validate_inputs(self.df, None, None, st, keep_n_elements_in_train)
+        split_type_validation = _canonical_split_type(split_type_validation)
+        split_type_test = _canonical_split_type(split_type_test)
+
         trainf, valf, testf = _validate_train_validation_test_fractions(
             train_fraction, validation_fraction, test_fraction
         )
@@ -769,11 +783,29 @@ class MatFold:
         ]:
             _warn_on_absent_labels(self.df, labels, sorted(split_types), parameter_name)
 
-        path = os.path.join(output_dir, write_base_str + 
-                            f".{split_type_validation}-val_{split_type_test}-test_{trainf}-{valf}-{testf}.csv")
-        frame: FrameType | None = inspect.currentframe()
-        serialized, serialized_text = self._serialize_call(frame)
-        del frame
+        path_base = _split_path(
+            output_dir, write_base_str, f"{split_type_validation}-val_{split_type_test}-test_{trainf}-{valf}-{testf}"
+        )
+        serialized, serialized_text = self._serialize_call(
+            "create_train_validation_test_splits",
+            {
+                "split_type_validation": split_type_validation,
+                "split_type_test": split_type_test,
+                "train_fraction": train_fraction,
+                "validation_fraction": validation_fraction,
+                "test_fraction": test_fraction,
+                "fraction_tolerance": fraction_tolerance,
+                "keep_n_elements_in_train": keep_n_elements_in_train,
+                "default_train": default_train,
+                "default_validation": default_validation,
+                "default_test": default_test,
+                "n_validation_min": n_validation_min,
+                "n_test_min": n_test_min,
+                "write_base_str": write_base_str,
+                "output_dir": output_dir,
+                "verbose": verbose,
+            },
+        )
 
         # One generator for both steps (trainval/test, then train/val) of this call.
         rng = self._rng()
@@ -866,31 +898,19 @@ class MatFold:
         }
 
         summary_text = json.dumps(summary, indent=4, default=_json_param_default)
-        with open(str(path).replace(".csv", ".summary.json"), "w") as summary_file:
+        with open(f"{path_base}.summary.json", "w") as summary_file:
             summary_file.write(summary_text)
 
         train_df = train_df.loc[:, self.cols_to_keep]
-        train_df.to_csv(
-            str(path).replace(".csv", ".train.csv"),
-            header=True,
-            index=False,
-        )
+        train_df.to_csv(f"{path_base}.train.csv", header=True, index=False)
         if val_df is not None:
             val_df = val_df.loc[:, self.cols_to_keep]
-            val_df.to_csv(
-                str(path).replace(".csv", ".validation.csv"),
-                header=True,
-                index=False,
-            )
+            val_df.to_csv(f"{path_base}.validation.csv", header=True, index=False)
         test_df = test_df.loc[:, self.cols_to_keep]
-        test_df.to_csv(
-            str(path).replace(".csv", ".test.csv"),
-            header=True,
-            index=False,
-        )
-        self._save_serialized(serialized, serialized_text, str(path).replace(".csv", ".json"))
+        test_df.to_csv(f"{path_base}.test.csv", header=True, index=False)
+        self._save_serialized(serialized, serialized_text, f"{path_base}.json")
         return train_df, val_df, test_df
-        
+
     def _create_train_test_splits(
         self,
         df: pd.DataFrame | None,
@@ -934,11 +954,7 @@ class MatFold:
         if rng is None:
             rng = self._rng()
 
-        default_train_indices_nelements = (
-            list(df[df["nelements"].isin(keep_n_elements_in_train)].index)
-            if len(keep_n_elements_in_train) > 0
-            else []
-        )
+        default_train_indices_nelements = _kept_indices(df, keep_n_elements_in_train)
 
         default_train_indices_splits = _get_split_set_indices(df, default_train, [], split_type, all_must_be_in_split_set=True)
         default_train_indices = list(
@@ -964,14 +980,14 @@ class MatFold:
 
         if default_train_fraction > train_fraction:
             raise ValueError(
-                f"Error. Default training set fraction ({default_train_fraction}) based on specified"
+                f"Error. Default training set fraction ({default_train_fraction}) based on specified "
                 f"`keep_n_elements_in_train` and `default_train` is larger than requested training set size ({train_fraction})."
             )
 
         if default_test_fraction > test_fraction:
             raise ValueError(
-                f"Error. Default test set fraction ({default_test_fraction}) based on specified"
-                f"`default_test` is larger than requested training set size ({test_fraction})."
+                f"Error. Default test set fraction ({default_test_fraction}) based on specified "
+                f"`default_test` is larger than requested test set size ({test_fraction})."
             )
 
         coverage = _LabelCoverage(
@@ -1064,13 +1080,13 @@ class MatFold:
 
         :param split_type: String specifying the splitting type.
         :param n_inner_splits: Number of inner splits (for nested k-fold); if set to 0, then `n_inner_splits` is set
-        equal to the number of inner test possiblities of each outer fold (i.e., each inner test set holds one
+        equal to the number of inner test possibilities of each outer fold (i.e., each inner test set holds one
         possibility out for all possible options; the summary file name then holds `l0`).
         :param n_outer_splits: Number of outer splits (k-fold); if set to 0, then `n_outer_splits` is set equal to the
-        number of test possiblities (i.e., each outer test set holds one possibility out for all possible options).
-        :param fraction_upper_limit: If a split possiblity is represented in the dataset with a fraction above
+        number of test possibilities (i.e., each outer test set holds one possibility out for all possible options).
+        :param fraction_upper_limit: If a split possibility is represented in the dataset with a fraction above
         this limit then the corresponding indices will be forced to be in the training set by default.
-        :param fraction_lower_limit: If a split possiblity is represented in the dataset with a fraction below
+        :param fraction_lower_limit: If a split possibility is represented in the dataset with a fraction below
         this limit then the corresponding indices will be forced to be in the training set by default.
         It must not be larger than `fraction_upper_limit`.
         :param keep_n_elements_in_train: List of number of elements for which the corresponding materials are kept
@@ -1093,11 +1109,7 @@ class MatFold:
         """
         if output_dir is None:
             output_dir = os.getcwd()
-
-        if keep_n_elements_in_train is None:
-            keep_n_elements_in_train = []
-        elif isinstance(keep_n_elements_in_train, int):
-            keep_n_elements_in_train = [keep_n_elements_in_train]
+        keep_n_elements_in_train = _as_list(keep_n_elements_in_train)
 
         _validate_inputs(
             self.df,
@@ -1106,25 +1118,34 @@ class MatFold:
             split_type,
             keep_n_elements_in_train,
         )
-        split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
+        split_type = _canonical_split_type(split_type)
 
-        frame: FrameType | None = inspect.currentframe()
-        serialized, serialized_text = self._serialize_call(frame)
-        del frame
-
-        default_train_indices = (
-            list(self.df[self.df["nelements"].isin(keep_n_elements_in_train)].index)
-            if len(keep_n_elements_in_train) > 0
-            else []
+        serialized, serialized_text = self._serialize_call(
+            "create_nested_splits",
+            {
+                "split_type": split_type,
+                "n_inner_splits": n_inner_splits,
+                "n_outer_splits": n_outer_splits,
+                "fraction_upper_limit": fraction_upper_limit,
+                "fraction_lower_limit": fraction_lower_limit,
+                "keep_n_elements_in_train": keep_n_elements_in_train,
+                "min_train_test_factor": min_train_test_factor,
+                "inner_equals_outer_split_strategy": inner_equals_outer_split_strategy,
+                "write_base_str": write_base_str,
+                "output_dir": output_dir,
+                "verbose": verbose,
+            },
         )
+
+        default_train_indices = _kept_indices(self.df, keep_n_elements_in_train)
         split_possibilities = _get_unique_split_possibilities(
             self.df,
             keep_n_elements_in_train,
             split_type,
         )
 
-        # Remove splits from test set that have larger fractions than `max_fraction_testset`
-        # then add their indices to `default_train_indices`
+        # Labels with a fraction outside [`fraction_lower_limit`, `fraction_upper_limit`] are never
+        # test labels; their materials stay in train.
         remove_from_test_dict = {
             k: round(v, 3)
             for k, v in self.split_statistics(split_type).items()
@@ -1140,14 +1161,13 @@ class MatFold:
         # A label held only by `keep_n_elements_in_train` materials is not a split possibility.
         remove_from_test_set = set(remove_from_test)
         split_possibilities = [sp for sp in split_possibilities if sp not in remove_from_test_set]
-        add_train_indices = []
-        for r in remove_from_test_set:
-            add_train_indices.extend(list(self.df[self.df[split_type] == r].index))
-        if split_type in ["elements", "periodictablerows", "periodictablegroups"]:
+        if split_type in MULTI_LABEL_SPLIT_TYPES:
             default_train_elements = remove_from_test.copy()
         else:
-            default_train_indices.extend(add_train_indices)
-            default_train_indices = list(set(default_train_indices))
+            add_train_indices = []
+            for r in remove_from_test_set:
+                add_train_indices.extend(list(self.df[self.df[split_type] == r].index))
+            default_train_indices = list(set(default_train_indices + add_train_indices))
             default_train_elements = []
 
         if n_outer_splits == 0:
@@ -1162,7 +1182,7 @@ class MatFold:
             )
 
         if verbose:
-            if split_type in ["elements", "periodictablerows", "periodictablegroups"]:
+            if split_type in MULTI_LABEL_SPLIT_TYPES:
                 print(
                     f"Default train {split_type} ({len(default_train_elements)}): {default_train_elements}",
                 )
@@ -1171,97 +1191,35 @@ class MatFold:
                 default_train_indices,
             )
             print(f"Possible test examples: {split_possibilities}")
-        if n_outer_splits > 1:
-            kf_outer = KFold(
-                n_splits=n_outer_splits,
-                random_state=self.seed,
-                shuffle=True,
-            )
-        else:
+        if n_outer_splits <= 1:
             raise ValueError("Error: `n_outer_splits` needs to be greater than 1.")
+        kf_outer = KFold(n_splits=n_outer_splits, random_state=self.seed, shuffle=True)
 
-        summary_outer_splits = pd.DataFrame(
-            columns=["n", "l", "train", "test", "ntrain", "ntest", "comment"],
-        )
-
-        # Splits for outer loop
-        for i, (
-            outer_train_possibility_indices,
-            outer_test_possibility_indices,
-        ) in enumerate(kf_outer.split(split_possibilities)):
-            # Outer train structure ids
-            outer_train_set = sorted(
-                set(
-                    np.take(
-                        split_possibilities,
-                        outer_train_possibility_indices,
-                    ).tolist()
-                    + default_train_elements,
-                ),
+        # Rows `n`, `l` (-1 for an outer fold), train and test labels, sizes and comment.
+        summary_rows: list[list] = []
+        fold_args = {
+            "split_type": split_type,
+            "default_train_elements": default_train_elements,
+            "default_train_indices": default_train_indices,
+            "min_train_test_factor": min_train_test_factor,
+            "summary_rows": summary_rows,
+            "verbose": verbose,
+        }
+        for i, (outer_train_positions, outer_test_positions) in enumerate(
+            kf_outer.split(split_possibilities)
+        ):
+            outer = self._nested_label_fold(
+                split_possibilities,
+                outer_train_positions,
+                outer_test_positions,
+                fold=(i, -1),
+                path_base=_split_path(output_dir, write_base_str, split_type, f"k{i}_outer"),
+                **fold_args,
             )
-
-            # Outer test structure ids
-            outer_test_set = np.take(split_possibilities, outer_test_possibility_indices).tolist()
-
-            if verbose:
-                print(
-                    f"\nSplitting: k{i}, {'-'.join(sorted(outer_test_set)) if split_type == 'elements' else ''}",
-                )
-                print(outer_train_set)
-                print(outer_test_set)
-
-            outer_train_indices, outer_test_indices = _get_train_test_indices(
-                self.df,
-                outer_train_set,
-                outer_test_set,
-                default_train_indices,
-                [],
-                split_type,
-            )
-
-            if not _check_split_indices_passed(
-                outer_train_indices + default_train_indices,
-                outer_test_indices,
-                min_train_test_factor,
-            ):
-                summary_outer_splits.loc[len(summary_outer_splits.index) + 1, :] = [
-                    i,
-                    -1,
-                    outer_train_set,
-                    outer_test_set,
-                    len(outer_train_indices) + len(default_train_indices),
-                    len(outer_test_indices),
-                    f"split check failed - factor = {min_train_test_factor}",
-                ]
+            if outer is None:
                 continue
+            outer_train_set, outer_train_indices, outer_test_df = outer
 
-            path_outer = os.path.join(
-                output_dir,
-                write_base_str + f".{split_type}.k{i}_outer.csv",
-            )
-
-            outer_train_df, outer_test_df = _create_and_save_split_dfs(
-                self.df,
-                outer_train_indices,
-                outer_test_indices,
-                default_train_indices,
-                [],
-                self.cols_to_keep,
-                path_outer,
-            )
-            _check_split_dfs(self.df, [outer_train_df, outer_test_df], verbose=verbose)
-
-            summary_outer_splits.loc[len(summary_outer_splits.index) + 1, :] = [
-                i,
-                -1,
-                outer_train_set,
-                outer_test_set,
-                len(outer_train_df),
-                len(outer_test_df),
-                "split successful",
-            ]
-
-            # Splits for inner loop
             inner_split_possibilities = [
                 split
                 for split in outer_train_set
@@ -1269,148 +1227,49 @@ class MatFold:
             ]
             # `n_inner_splits=0`: leave one label out per inner fold, counted for each outer fold.
             n_inner = len(inner_split_possibilities) if n_inner_splits == 0 else n_inner_splits
-            if n_inner > 1:
-                kf_inner = KFold(
-                    n_splits=n_inner,
-                    random_state=self.seed,
-                    shuffle=True,
-                )
-            else:
-                kf_inner = None
+            if n_inner <= 1:
+                continue
+            kf_inner = KFold(n_splits=n_inner, random_state=self.seed, shuffle=True)
 
-            if kf_inner is not None and inner_equals_outer_split_strategy:
+            if inner_equals_outer_split_strategy:
                 if len(inner_split_possibilities) < n_inner:
                     raise ValueError(
                         f"Error: `n_inner_splits`, {n_inner}, is larger than available "
                         f"`split_possibilities` of the inner train set, {len(inner_split_possibilities)} "
-                        f"for splitting strategy {split_type}, `max_fraction_testset` "
-                        f"cutoff of {fraction_upper_limit}, and `n_outer_splits` of {n_outer_splits}.",
+                        f"for splitting strategy {split_type}, `fraction_lower_limit` / `fraction_upper_limit` "
+                        f"of {fraction_lower_limit} / {fraction_upper_limit}, and `n_outer_splits` of "
+                        f"{n_outer_splits}.",
                     )
-                for j, (
-                    inner_train_possibility_indices,
-                    inner_test_possibility_indices,
-                ) in enumerate(kf_inner.split(list(inner_split_possibilities))):
-                    # Inner train structure ids
-                    inner_train_set = sorted(
-                        set(
-                            np.take(
-                                list(inner_split_possibilities),
-                                inner_train_possibility_indices,
-                            ).tolist()
-                            + default_train_elements,
+                for j, (inner_train_positions, inner_test_positions) in enumerate(
+                    kf_inner.split(inner_split_possibilities)
+                ):
+                    self._nested_label_fold(
+                        inner_split_possibilities,
+                        inner_train_positions,
+                        inner_test_positions,
+                        fold=(i, j),
+                        path_base=_split_path(
+                            output_dir, write_base_str, split_type, f"k{i}_outer", f"l{j}_inner"
                         ),
+                        outer_test_df=outer_test_df,
+                        **fold_args,
                     )
-
-                    # Inner test structure ids
-                    inner_test_set = np.take(
-                        list(inner_split_possibilities),
-                        inner_test_possibility_indices,
-                    ).tolist()
-
-                    if verbose:
-                        print(
-                            f"\nSplitting: k{i}, i{j}, "
-                            f"{'-'.join(sorted(inner_test_set)) if split_type == 'elements' else ''}",
-                        )
-                        print(inner_train_set)
-                        print(inner_test_set)
-
-                    inner_train_indices, inner_test_indices = _get_train_test_indices(
-                        self.df,
-                        inner_train_set,
-                        inner_test_set,
-                        default_train_indices,
-                        [],
-                        split_type,
-                    )
-                    # Ensure that no outer_test_indices are present in inner_test_indices
-                    inner_test_indices = [
-                        ind
-                        for ind in inner_test_indices
-                        if ind not in outer_test_indices
-                    ]
-
-                    if not _check_split_indices_passed(
-                        inner_train_indices + default_train_indices,
-                        inner_test_indices,
-                        min_train_test_factor,
-                    ):
-                        summary_outer_splits.loc[
-                            len(summary_outer_splits.index) + 1,
-                            :,
-                        ] = [
-                            i,
-                            j,
-                            inner_train_set,
-                            inner_test_set,
-                            len(inner_train_indices) + len(default_train_indices),
-                            len(inner_test_indices),
-                            f"split check failed - factor = {min_train_test_factor}",
-                        ]
-                        continue
-
-                    path_inner = os.path.join(
-                        output_dir,
-                        write_base_str + f".{split_type}.k{i}_outer.l{j}_inner.csv",
-                    )
-
-                    inner_train_df, inner_test_df = _create_and_save_split_dfs(
-                        self.df,
-                        inner_train_indices,
-                        inner_test_indices,
-                        default_train_indices,
-                        [],
-                        self.cols_to_keep,
-                        path_inner,
-                    )
-                    _check_split_dfs(
-                        self.df,
-                        [outer_test_df, inner_train_df, inner_test_df],
-                        verbose=verbose,
-                    )
-                    summary_outer_splits.loc[len(summary_outer_splits.index) + 1, :] = [
-                        i,
-                        j,
-                        inner_train_set,
-                        inner_test_set,
-                        len(inner_train_indices) + len(default_train_indices),
-                        len(inner_test_indices),
-                        "split successful",
-                    ]
-
-            elif kf_inner is not None:
+            else:
                 for j, (train_inner_index_index, test_inner_index_index) in enumerate(
                     kf_inner.split(outer_train_indices),
                 ):
                     if verbose:
                         print(f"Splitting inner {j!s}")
-                    train_inner_index = np.take(
-                        outer_train_indices,
-                        train_inner_index_index,
-                    )
-                    test_inner_index = np.take(
-                        outer_train_indices,
-                        test_inner_index_index,
-                    )
-
-                    final_inner_train_indices = default_train_indices + list(
-                        train_inner_index,
-                    )
-                    final_inner_test_indices = test_inner_index.copy()
-
-                    path_inner = os.path.join(
-                        output_dir,
-                        write_base_str + f".{split_type}.k{i}_outer.l{j}_inner.csv",
-                    )
-
+                    train_inner_index = np.take(outer_train_indices, train_inner_index_index)
+                    test_inner_index = np.take(outer_train_indices, test_inner_index_index)
                     inner_train_df, inner_test_df = _create_and_save_split_dfs(
                         self.df,
-                        final_inner_train_indices,
-                        final_inner_test_indices,
+                        default_train_indices + list(train_inner_index),
+                        test_inner_index,
                         [],
                         [],
                         self.cols_to_keep,
-                        path_inner,
+                        _split_path(output_dir, write_base_str, split_type, f"k{i}_outer", f"l{j}_inner"),
                     )
                     _check_split_dfs(
                         self.df,
@@ -1418,17 +1277,83 @@ class MatFold:
                         verbose=verbose,
                     )
 
+        summary_outer_splits = pd.DataFrame(
+            summary_rows,
+            columns=["n", "l", "train", "test", "ntrain", "ntest", "comment"],
+            index=range(1, len(summary_rows) + 1),
+        )
         summary_outer_splits.to_csv(
-            os.path.join(
-                output_dir,
-                write_base_str
-                + f".{split_type}.summary.k{n_outer_splits}.l{n_inner_splits}."
+            _split_path(
+                output_dir, write_base_str, split_type, "summary", f"k{n_outer_splits}", f"l{n_inner_splits}",
                 f"{self.return_frac}.csv",
             ),
         )
         self._save_serialized(
-            serialized, serialized_text, os.path.join(output_dir, write_base_str + f".{split_type}.json")
+            serialized, serialized_text, _split_path(output_dir, write_base_str, split_type, "json")
         )
+
+    def _nested_label_fold(
+        self,
+        possibilities: list,
+        train_positions: np.ndarray,
+        test_positions: np.ndarray,
+        split_type: str,
+        default_train_elements: list,
+        default_train_indices: list,
+        min_train_test_factor: float | None,
+        fold: tuple[int, int],
+        path_base: str,
+        summary_rows: list[list],
+        verbose: bool,
+        outer_test_df: pd.DataFrame | None = None,
+    ) -> tuple[list, list, pd.DataFrame] | None:
+        """Make one label fold of `create_nested_splits`: an outer fold, or an inner one if `outer_test_df` is given.
+
+        The fold's test labels are the `possibilities` at `test_positions`; its train labels those at
+        `train_positions` plus `default_train_elements`. An inner fold's test set leaves out the outer test
+        materials. A fold that fails `_check_split_indices_passed` writes no files. Either way, the fold is
+        appended to `summary_rows`.
+
+        :param fold: Outer and inner fold numbers (-1 for an outer fold).
+        :param path_base: Path of the fold's CSV files, without the `.train.csv` / `.test.csv` ending.
+        :return: The fold's train labels, train indices (without `default_train_indices`) and test DataFrame,
+        or `None` if the fold failed the check.
+        """
+        train_set = sorted(set(np.take(possibilities, train_positions).tolist() + default_train_elements))
+        test_set = np.take(possibilities, test_positions).tolist()
+        i, j = fold
+        if verbose:
+            fold_name = f"k{i}" if j < 0 else f"k{i}, i{j}"
+            print(f"\nSplitting: {fold_name}, {'-'.join(sorted(test_set)) if split_type == 'elements' else ''}")
+            print(train_set)
+            print(test_set)
+
+        train_indices, test_indices = _get_train_test_indices(
+            self.df, train_set, test_set, default_train_indices, [], split_type
+        )
+        if outer_test_df is not None:
+            outer_test_indices = set(outer_test_df.index)
+            test_indices = [ind for ind in test_indices if ind not in outer_test_indices]
+
+        if not _check_split_indices_passed(
+            train_indices + default_train_indices, test_indices, min_train_test_factor
+        ):
+            summary_rows.append([
+                i, j, train_set, test_set, len(train_indices) + len(default_train_indices), len(test_indices),
+                f"split check failed - factor = {min_train_test_factor}",
+            ])
+            return None
+
+        train_df, test_df = _create_and_save_split_dfs(
+            self.df, train_indices, test_indices, default_train_indices, [], self.cols_to_keep, path_base
+        )
+        _check_split_dfs(
+            self.df,
+            [train_df, test_df] if outer_test_df is None else [outer_test_df, train_df, test_df],
+            verbose=verbose,
+        )
+        summary_rows.append([i, j, train_set, test_set, len(train_df), len(test_df), "split successful"])
+        return train_set, train_indices, test_df
 
     def create_loo_split(
         self,
@@ -1467,26 +1392,26 @@ class MatFold:
         """
         if output_dir is None:
             output_dir = os.getcwd()
-
-        if keep_n_elements_in_train is None:
-            keep_n_elements_in_train = []
-        elif isinstance(keep_n_elements_in_train, int):
-            keep_n_elements_in_train = [keep_n_elements_in_train]
+        keep_n_elements_in_train = _as_list(keep_n_elements_in_train)
 
         _validate_inputs(self.df, None, None, split_type, keep_n_elements_in_train)
-        split_type = VALID_SPLIT_TYPES[split_type.replace("_", "")]
+        split_type = _canonical_split_type(split_type)
 
-        frame: FrameType | None = inspect.currentframe()
-        serialized, serialized_text = self._serialize_call(frame)
-        del frame
+        serialized, serialized_text = self._serialize_call(
+            "create_loo_split",
+            {
+                "split_type": split_type,
+                "loo_label": loo_label,
+                "keep_n_elements_in_train": keep_n_elements_in_train,
+                "write_base_str": write_base_str,
+                "output_dir": output_dir,
+                "verbose": verbose,
+            },
+        )
         # The label in file names, with "/" (e.g. point group `2/m`) replaced.
         loo_label_path = str(loo_label).replace("/", "_")
 
-        default_train_indices = (
-            list(self.df[self.df["nelements"].isin(keep_n_elements_in_train)].index)
-            if len(keep_n_elements_in_train) > 0
-            else []
-        )
+        default_train_indices = _kept_indices(self.df, keep_n_elements_in_train)
         split_possibilities = _get_unique_split_possibilities(
             self.df,
             keep_n_elements_in_train,
@@ -1520,10 +1445,7 @@ class MatFold:
                 f"(len={len(test_indices)}) set is empty and split cannot be created.",
             )
 
-        path_outer = os.path.join(
-            output_dir,
-            write_base_str + f".{split_type}.loo.{loo_label_path}.csv",
-        )
+        path_base = _split_path(output_dir, write_base_str, split_type, "loo", loo_label_path)
         train_df, test_df = _create_and_save_split_dfs(
             self.df,
             train_indices,
@@ -1531,7 +1453,7 @@ class MatFold:
             default_train_indices,
             [],
             self.cols_to_keep,
-            path_outer,
+            path_base,
         )
         _check_split_dfs(self.df, [train_df, test_df], verbose=verbose)
 
@@ -1546,35 +1468,25 @@ class MatFold:
         ]
 
         summary_loo_split.to_csv(
-            os.path.join(
-                output_dir,
-                write_base_str
-                + f".{split_type}.summary.loo.{loo_label_path}."
-                f"{self.return_frac}.csv",
+            _split_path(
+                output_dir, write_base_str, split_type, "summary", "loo", loo_label_path, f"{self.return_frac}.csv"
             ),
         )
-        self._save_serialized(
-            serialized,
-            serialized_text,
-            os.path.join(output_dir, write_base_str + f".{split_type}.loo.{loo_label_path}.json"),
-        )
+        self._save_serialized(serialized, serialized_text, f"{path_base}.json")
         return train_df.loc[:, self.cols_to_keep], test_df.loc[:, self.cols_to_keep]
 
-    def _serialize_call(self, frame: FrameType | None) -> tuple[dict, str]:
-        """Return the serialized state with the calling split method's parameters, and its JSON text.
+    def _serialize_call(self, split_function: str, split_parameters: dict) -> tuple[dict, str]:
+        """Return the serialized state with a split method's name and parameters, and its JSON text.
 
-        The parameters are deep copies, so later changes to the caller's objects don't reach
-        the JSON. The text is made here, before the split runs, so an unserializable parameter
-        raises before any file is written. Paths become strings and numpy scalars Python numbers.
+        `split_parameters` must hold every parameter of `split_function` (`from_json` calls it
+        with them), in signature order. They are deep-copied, so later changes to the caller's
+        objects don't reach the JSON. The text is made here, before the split runs, so an
+        unserializable parameter raises before any file is written. Paths become strings and
+        numpy scalars Python numbers.
         """
-        if frame is None:
-            raise RuntimeError("Could not get current frame")
-        keys, _, _, values = inspect.getargvalues(frame)
         serialized = dict(self.serialized)
-        serialized["split_function_called"] = frame.f_code.co_name
-        serialized["split_parameters"] = {
-            key: copy.deepcopy(values[key]) for key in keys if key != "self"
-        }
+        serialized["split_function_called"] = split_function
+        serialized["split_parameters"] = copy.deepcopy(split_parameters)
         return serialized, json.dumps(serialized, indent=4, default=_json_param_default)
 
     def _save_serialized(
@@ -2002,27 +1914,10 @@ def _get_unique_split_possibilities(
     :return: List of unique split labels.
     """
     if len(keep_n_elements_in_train) > 0:
-        if split_type in ["elements", "periodictablerows", "periodictablegroups"]:
-            split_possibilities = sorted(
-                {
-                    item
-                    for sublist in df[~df["nelements"].isin(keep_n_elements_in_train)][split_type]
-                    for item in sublist
-                }
-            )
-        else:
-            split_possibilities = sorted(
-                set(
-                    df[~df["nelements"].isin(keep_n_elements_in_train)][split_type]
-                )
-            )
-    elif split_type in ["elements", "periodictablerows", "periodictablegroups"]:
-        split_possibilities = sorted(
-            {item for sublist in df[split_type] for item in sublist}
-        )
-    else:
-        split_possibilities = sorted(set(df[split_type]))
-    return split_possibilities
+        df = df[~df["nelements"].isin(keep_n_elements_in_train)]
+    if split_type in MULTI_LABEL_SPLIT_TYPES:
+        return sorted({item for sublist in df[split_type] for item in sublist})
+    return sorted(set(df[split_type]))
 
 def _get_split_set_indices(
     df: pd.DataFrame,
@@ -2043,35 +1938,13 @@ def _get_split_set_indices(
     """
     if len(split_set) == 0:
         return []
-    if split_type not in ["elements", "periodictablerows", "periodictablegroups"]:
-        return sorted(
-            set(df[df[split_type].isin(split_set)].index) - set(default_indices)
-        )
+    if split_type not in MULTI_LABEL_SPLIT_TYPES:
+        in_split_set = df[split_type].isin(split_set)
     else:
-        if all_must_be_in_split_set:
-            return sorted(
-                set(
-                    df[
-                        df.apply(
-                            lambda x: all(e in split_set for e in x[split_type]),
-                            axis=1,
-                        )
-                    ].index,
-                )
-                - set(default_indices),
-            )
-        else:
-            return sorted(
-                set(
-                    df[
-                        df.apply(
-                            lambda x: any(e in split_set for e in x[split_type]),
-                            axis=1,
-                        )
-                    ].index,
-                )
-                - set(default_indices),
-            )
+        label_set = set(split_set)
+        holds = all if all_must_be_in_split_set else any
+        in_split_set = df[split_type].map(lambda row: holds(e in label_set for e in row)).astype(bool)
+    return sorted(set(df.index[in_split_set.to_numpy()]) - set(default_indices))
 
 def _get_train_test_indices(
     df: pd.DataFrame,
@@ -2084,7 +1957,7 @@ def _get_train_test_indices(
     """Determine the split indices based in the specified `split_type` and train and test sets.
 
     The returned split indices do not include `default_train_indices`
-    (they are added manually later in `_save_split_dfs`).
+    (they are added later, in `_create_and_save_split_dfs`).
 
     :param df: DataFrame containing the dataset.
     :param train_set: Training set options (e.g., list of spacegroups in the training set).

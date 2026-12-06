@@ -6,6 +6,7 @@ train by `keep_n_elements_in_train`.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,7 +15,7 @@ from pymatgen.core import Lattice, Structure
 
 from MatFold import MatFold
 
-TEST_DIR = "test/"
+TEST_DIR = Path(__file__).parent
 FRACTIONS = {"train_fraction": 0.6, "validation_fraction": 0.2, "test_fraction": 0.2}
 TOLERANCE = 0.05
 
@@ -56,9 +57,9 @@ def oxide_data():
 @pytest.fixture(scope="module")
 def repo_data():
     """The repository's 1670-row test data set."""
-    with open(TEST_DIR + "test.json") as fp:
+    with open(TEST_DIR / "test.json") as fp:
         cifs = json.load(fp)
-    return pd.read_csv(TEST_DIR + "test.csv", header=None), cifs
+    return pd.read_csv(TEST_DIR / "test.csv", header=None), cifs
 
 
 @pytest.fixture(scope="module")
@@ -114,9 +115,9 @@ def test_oxides_no_leak_and_fractions(oxide_data, tmp_path, seed):
 @pytest.fixture(scope="module")
 def small_data():
     """The first 26 rows of the element test data set (few enough to search `index` labels)."""
-    with open(TEST_DIR + "test_elements.json") as fp:
+    with open(TEST_DIR / "test_elements.json") as fp:
         cifs = json.load(fp)
-    return pd.read_csv(TEST_DIR + "test_elements.csv", header=0, nrows=26), cifs
+    return pd.read_csv(TEST_DIR / "test_elements.csv", header=0, nrows=26), cifs
 
 
 # Data set and fractions per split type; the repo data has row2 (O) in every material, so
@@ -187,11 +188,13 @@ def test_n_test_min_met(oxide_data, tmp_path, n_test_min):
     assert len(summary["validation_set_labels"]) >= n_test_min
 
 
-def test_search_when_fill_cannot_reach_n_test_min(oxide_data, tmp_path):
+def test_search_when_fill_cannot_reach_n_test_min(oxide_data, tmp_path, monkeypatch):
     """Five metals rarely fit under 0.25 unless they are neighbours sharing materials.
 
-    With seed 0 every greedy fill stops short of five test labels; the search finds five.
+    With the greedy fill off (as when every fill stops short of five test labels), the search
+    finds five.
     """
+    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
     df, bulk = oxide_data
     mf = MatFold(df, bulk, seed=0)
     *_, summary = _split(mf, tmp_path, "elements", n_test_min=5)
@@ -263,19 +266,33 @@ def test_overlapping_default_labels_raise(repo_mf, tmp_path, defaults, names):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_impossible_split_raises_quickly(repo_data, tmp_path):
-    """An unreachable target raises the search error (with a hint) within seconds."""
-    import time
+def test_impossible_split_raises(repo_data, tmp_path, monkeypatch):
+    """An unreachable target raises the search error (with a hint) within the check budget.
 
+    The search is counted instead of timed: it may not compute more than `SEARCH_CHECK_BUDGET`
+    coverages.
+    """
+    import MatFold.main as main
+
+    n_counts = 0
+    count = main._LabelCoverage.count
+
+    def counted(self, state):
+        nonlocal n_counts
+        n_counts += 1
+        return count(self, state)
+
+    monkeypatch.setattr(main._LabelCoverage, "count", counted)
     df, bulk = repo_data
     mf = MatFold(df, bulk)
-    start = time.perf_counter()
     with pytest.raises(ValueError, match="n_test_min"):
         mf.create_train_validation_test_splits(
             "elements", "elements", **FRACTIONS, fraction_tolerance=0.001, n_test_min=10,
             output_dir=str(tmp_path),
         )
-    assert time.perf_counter() - start < 5
+    n_labels = len(mf.split_statistics("elements"))
+    # Each greedy attempt counts once per label, plus its start and its result; the search once per check.
+    assert n_counts <= main.GREEDY_FILL_ATTEMPTS * (n_labels + 2) + main.SEARCH_CHECK_BUDGET
 
 
 def test_search_budget_error(repo_data, tmp_path, monkeypatch):
@@ -434,7 +451,7 @@ def test_absent_default_labels_warn(repo_mf, tmp_path):
     import warnings
 
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         repo_mf.create_train_validation_test_splits(
             "sgnum", "sgnum", **FRACTIONS, default_test=["Fm-3m"], output_dir=tmp_path,
         )

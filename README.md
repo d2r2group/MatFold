@@ -63,7 +63,8 @@ are referred to in the `df` labels are provided in `bulk_dict` (and each string
 specifying `structureid` should match).
 
 During initialization of `MatFold` the user can also pick a random subset of the data by specifying the 
-variable `return_frac`. When this value is set to less than 1.0, then the variable 
+variable `return_frac`, the fraction of the unique bulk structures (`structureid`s, not rows) to keep; all rows
+of a kept structure are kept. When this value is set to less than 1.0, then the variable 
 `always_include_n_elements` can be specified to ensure that materials with a certain number of unique elements 
 is always included (*i.e.*, not affected by the `return_frac` sampling). 
 For example, `always_include_n_elements=[1, 2]` would ensure that all elemental and binary compounds remain 
@@ -77,12 +78,15 @@ structural holdout strategies when creating their splits. The available splittin
 - `structureid` (or `structure`) [split by parent bulk structure - this is identical to `index` for datasets where each entry corresponds to a unique bulk structure]
 - `composition` (or `comp`)
 - `chemsys` (or `chemicalsystem`)
-- `sgnum` (or `spacegroup`, `spacegroupnumber`)
-- `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`)
+- `sgnum` (or `spacegroup`, `spacegroupnumber`): the space group *symbol* (*e.g.*, `Fm-3m`), despite the name
+- `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`, `pointgroupnumber`): the point group symbol (*e.g.*, `m-3m`)
 - `crystalsys` (or `crystalsystem`)
 - `elements` (or `elems`)
 - `periodictablerows` (or `ptrows`)
 - `periodictablegroups` (or `ptgroups`)
+
+The symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) come from pymatgen's `SpacegroupAnalyzer` with a
+symmetry tolerance `symprec` of 0.1 Å (the constant `MatFold.main.SYMPREC`).
 
 Further, the user can analyze the distribution of unique split values and the corresponding 
 fraction (prevalence) in the dataset by using the class function `split_statistics`. 
@@ -220,8 +224,8 @@ various types of cross-validation splits based on the following criteria
 - `structureid` (or `structure`)
 - `composition` (or `comp`)
 - `chemsys` (or `chemicalsystem`)
-- `sgnum` (or `spacegroup`, `spacegroupnumber`)
-- `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`)
+- `sgnum` (or `spacegroup`, `spacegroupnumber`): the space group *symbol* (*e.g.*, `Fm-3m`), despite the name
+- `pointgroup` (or `pg`, `pointgroupsymbol`, `pgsymbol`, `pointgroupnumber`): the point group symbol (*e.g.*, `m-3m`)
 - `crystalsys` (or `crystalsystem`)
 - `elements` (or `elems`)
 - `periodictablerows` (or `ptrows`)
@@ -254,7 +258,8 @@ are optional and may be retained specifying the `cols_to_keep` parameter describ
 - `bulk_dict`: Dictionary containing \<structureid> as keys (strings) and the corresponding bulk structure as
 values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure`; `ase` itself is not imported;
 its cell must have a nonzero volume) or a `Structure.as_dict()` dictionary.
-- `return_frac`: The fraction of the df dataset that is utilized during splitting.
+- `return_frac`: The fraction of the unique bulk structures (`structureid`s, not rows) of `df` that is
+utilized during splitting, drawn at random with `seed`; all rows of a kept structure are kept.
 Must be larger than 0.0 and equal/less than 1.0 (=100%), and select at least one structure.
 - `always_include_n_elements`: A list of number of elements for which the corresponding materials are
 always to be included in the dataset (for cases where `return_frac` < 1.0).
@@ -308,11 +313,11 @@ form used to write the JSON, since only the keys are checksummed).
 - `create_splits`: Whether to create splits with the same json settings. The split CSVs and summary are
 written; the split JSON is not, so `json_file` is never overwritten.
 - `enforce_checksums`: If `True`, checksums of the provided `df` and `bulk_dict` are compared to the 
-checksums stored in the json_file. If they do not match, a error is raised (a JSON written before v2.0.0
+checksums stored in the json_file. If they do not match, an error is raised (a JSON written before v2.0.0
 always fails the `bulk_dict` check). If the json_file holds no checksums, a warning is issued instead. If `False`, nothing is checked and no checksum warning is issued.
 - `write_base_str`: Base string for writing split files. If not `None`, overwrites the value stored 
 in the json_file.
-- `param output_dir`: Directory where split files are written to. If not `None`, overwrites the value stored 
+- `output_dir`: Directory where split files are written to. If not `None`, overwrites the value stored 
 in the json_file.
 - `verbose`: If `True`, prints additional information during split creation. If not `None`, overwrites the 
 value stored in the json_file.
@@ -384,7 +389,8 @@ in the train set by default. For example, '2' will keep all binaries in the trai
 holding a test or validation label.
 - `default_train`: List of split labels which are put in the train set by default.
 - `default_validation`: List of split labels which are put in the validation set by default.
-- `default_test`: List of split labels which are put in the test set by default. A `ValueError` is raised if a
+- `default_test`: List of split labels which are put in the test set by default. Each `default_*` parameter also
+accepts a single label instead of a list. A `ValueError` is raised if a
 label is in more than one of `default_train`, `default_validation` and `default_test`, or if a material kept in
 train by `keep_n_elements_in_train` holds a `default_validation` or `default_test` label. A `UserWarning` is
 issued for `default_*` labels that no material holds.
@@ -432,13 +438,13 @@ utilizing the class function `from_json` and is named `<write_base_str>.<split_t
 
 - `split_type`: String specifying the splitting type.
 - `n_inner_splits`: Number of inner splits (for nested k-fold); if set to 0, then `n_inner_splits` is set
-equal to the number of inner test possiblities of each outer fold (i.e., each inner test set holds one
+equal to the number of inner test possibilities of each outer fold (i.e., each inner test set holds one
 possibility out for all possible options; the summary file name then holds `l0`)
 - `n_outer_splits`: Number of outer splits (k-fold); if set to 0, then `n_outer_splits` is set equal to the
-number of test possiblities (i.e., each outer test set holds one possibility out for all possible options)
-- `fraction_upper_limit`: If a split possiblity is represented in the dataset with a fraction above
+number of test possibilities (i.e., each outer test set holds one possibility out for all possible options)
+- `fraction_upper_limit`: If a split possibility is represented in the dataset with a fraction above
 this limit then the corresponding indices will be forced to be in the training set by default.
-- `fraction_lower_limit`: If a split possiblity is represented in the dataset with a fraction below
+- `fraction_lower_limit`: If a split possibility is represented in the dataset with a fraction below
 this limit then the corresponding indices will be forced to be in the training set by default.
 It must not be larger than `fraction_upper_limit`.
 - `keep_n_elements_in_train`: List of number of elements for which the corresponding materials are kept
