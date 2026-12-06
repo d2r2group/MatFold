@@ -42,6 +42,31 @@ def test_cifs_to_dict():
     assert all(value["@class"] == "Structure" for value in bulk_dict.values())
 
 
+def test_cifs_to_dict_keeps_inner_dots_and_reads_upper_case(tmp_path):
+    """Only the final extension is removed, matched case-insensitively; other files are skipped."""
+    import shutil
+
+    cif = TEST_DIR / "struc1.cif"
+    for name in ["a.cif.cif", "b.CIF", "c.cifx.cif", "d.cifx", "e.txt"]:
+        shutil.copy(cif, tmp_path / name)
+    assert list(cifs_to_dict(tmp_path)) == ["a.cif", "b", "c.cifx"]
+
+
+def test_cifs_to_dict_same_name_different_case_raises(tmp_path, monkeypatch):
+    """Two files that differ only in the case of `.cif` would share a key, so they raise.
+
+    The listing is stubbed, since a case-insensitive file system cannot hold both files.
+    """
+    import shutil
+
+    import MatFold.data as data_module
+
+    shutil.copy(TEST_DIR / "struc1.cif", tmp_path / "a.cif")
+    monkeypatch.setattr(data_module.os, "listdir", lambda _: ["a.cif", "a.CIF"])
+    with pytest.raises(ValueError, match="several cif files named `a`"):
+        cifs_to_dict(tmp_path)
+
+
 @pytest.fixture
 def load_test_data():
     """Load the test `bulk_dict` and `df`."""
@@ -548,6 +573,15 @@ def test_duplicate_df_index_raises(load_test_data):
         MatFold(duplicated, cifs)
 
 
+@pytest.mark.parametrize("column", ["elements", "structureid"])
+def test_df_column_named_like_label_column_raises(load_test_data, column):
+    """A `df` column named like a split label column raises instead of being overwritten."""
+    cifs, data = load_test_data
+    clashing = data.rename(columns={1: column})
+    with pytest.raises(ValueError, match=f"split label columns, \\['{column}'\\]"):
+        MatFold(clashing, cifs)
+
+
 def test_empty_df_raises(load_test_data):
     """An empty `df`, or a `return_frac` that selects no structure, raises a clear `ValueError`."""
     cifs, data = load_test_data
@@ -874,16 +908,101 @@ def _from_json_warnings(load_test_data, json_path, serialized, enforce_checksums
 
 
 def test_json_records_library_versions(load_test_data, tmp_path):
-    """The JSON records the installed MatFold, pymatgen, spglib and numpy versions."""
+    """The JSON records the MatFold version, and the installed library versions under one key."""
     from importlib.metadata import version
 
     from MatFold import __version__
 
     _, serialized = _write_json(load_test_data, tmp_path)
     assert serialized["MatFold"] == f"v{__version__}"
-    assert serialized["pymatgen"] == version("pymatgen")
-    assert serialized["spglib"] == version("spglib")
-    assert serialized["numpy"] == version("numpy")
+    assert serialized["library_versions"] == {
+        library: version(library)
+        for library in ("pymatgen", "pymatgen-core", "spglib", "numpy")
+    }
+    assert not {"pymatgen", "spglib", "numpy"} & set(serialized)
+
+
+def test_json_records_split_changing_constants(load_test_data, tmp_path, monkeypatch):
+    """The JSON records the `SYMPREC` used at construction and `GREEDY_FILL_ATTEMPTS` at split time.
+
+    `GREEDY_FILL_ATTEMPTS` goes only into train/validation/test JSONs, also when a nested or
+    leave-one-out split follows one on the same instance.
+    """
+    import MatFold.data as data_module
+    import MatFold.labels as labels_module
+
+    cifs, data = load_test_data
+    monkeypatch.setattr(data_module, "SYMPREC", 0.05)
+    mf = MatFold(data, cifs)
+    monkeypatch.setattr(data_module, "SYMPREC", 0.2)
+    monkeypatch.setattr(labels_module, "GREEDY_FILL_ATTEMPTS", 7)
+    mf.create_train_validation_test_splits(
+        "index", "crystalsys", **TVT, output_dir=tmp_path
+    )
+    mf.create_loo_split("elements", "Fe", output_dir=tmp_path)
+    mf.create_nested_splits(
+        "crystalsys", n_outer_splits=2, n_inner_splits=2, output_dir=tmp_path
+    )
+    loaded = [json.loads(p.read_text()) for p in _split_jsons(tmp_path)]
+    serialized = {s["split_function_called"]: s for s in loaded}
+    assert set(serialized) == {
+        "create_train_validation_test_splits",
+        "create_loo_split",
+        "create_nested_splits",
+    }
+    assert all(s["symprec"] == 0.05 for s in serialized.values())
+    assert (
+        serialized["create_train_validation_test_splits"]["greedy_fill_attempts"] == 7
+    )
+    assert "greedy_fill_attempts" not in serialized["create_loo_split"]
+    assert "greedy_fill_attempts" not in serialized["create_nested_splits"]
+
+
+def test_from_json_warns_on_symprec_mismatch(load_test_data, tmp_path):
+    """`from_json` warns when the JSON's `symprec` differs from `MatFold.data.SYMPREC`."""
+    json_path, serialized = _write_json(load_test_data, tmp_path)
+    serialized["symprec"] = 0.01
+    messages = _from_json_warnings(load_test_data, json_path, serialized)
+    assert any("symprec 0.01" in m and "SYMPREC` is 0.1" in m for m in messages)
+
+
+def test_from_json_warns_on_greedy_fill_attempts_mismatch(load_test_data, tmp_path):
+    """`from_json` warns when a train/validation/test JSON's `greedy_fill_attempts` differs."""
+    json_path, serialized = _write_json(load_test_data, tmp_path)
+    serialized["greedy_fill_attempts"] = 3
+    messages = _from_json_warnings(load_test_data, json_path, serialized)
+    assert any(
+        "greedy_fill_attempts 3" in m and "GREEDY_FILL_ATTEMPTS` is 50" in m
+        for m in messages
+    )
+
+
+@pytest.mark.parametrize("method", ["loo", "nested"])
+def test_from_json_no_greedy_fill_warning_for_nested_or_loo(
+    load_test_data, tmp_path, method
+):
+    """Nested and leave-one-out splits use no greedy fill, so their JSONs get no such warning."""
+    cifs, data = load_test_data
+    mf = MatFold(data, cifs)
+    if method == "loo":
+        mf.create_loo_split("elements", "Fe", output_dir=tmp_path)
+    else:
+        mf.create_nested_splits(
+            "crystalsys", n_outer_splits=2, n_inner_splits=2, output_dir=tmp_path
+        )
+    (json_path,) = _split_jsons(tmp_path)
+    serialized = json.loads(json_path.read_text())
+    serialized["greedy_fill_attempts"] = 3
+    messages = _from_json_warnings(load_test_data, json_path, serialized)
+    assert not [m for m in messages if "greedy_fill_attempts" in m]
+
+
+def test_from_json_no_warning_without_recorded_constants(load_test_data, tmp_path):
+    """A JSON without `symprec` and `greedy_fill_attempts` gives no warning about them."""
+    json_path, serialized = _write_json(load_test_data, tmp_path)
+    del serialized["symprec"], serialized["greedy_fill_attempts"]
+    messages = _from_json_warnings(load_test_data, json_path, serialized)
+    assert not [m for m in messages if "symprec" in m or "greedy_fill" in m]
 
 
 def test_from_json_no_warning_for_current_json(load_test_data, tmp_path):
@@ -897,6 +1016,7 @@ def test_from_json_no_warning_for_current_json(load_test_data, tmp_path):
     "library, effect",
     [
         ("pymatgen", "Symmetry labels"),
+        ("pymatgen-core", "Symmetry labels"),
         ("spglib", "Symmetry labels"),
         ("numpy", "Random draws"),
     ],
@@ -904,18 +1024,18 @@ def test_from_json_no_warning_for_current_json(load_test_data, tmp_path):
 def test_from_json_warns_on_library_version_mismatch(
     load_test_data, tmp_path, library, effect
 ):
-    """`from_json` warns when the JSON's pymatgen, spglib or numpy version differs from the installed one."""
+    """`from_json` warns when a recorded library version differs from the installed one."""
     json_path, serialized = _write_json(load_test_data, tmp_path)
-    serialized[library] = "0.0.1"
+    serialized["library_versions"][library] = "0.0.1"
     messages = _from_json_warnings(load_test_data, json_path, serialized)
-    assert any(library in m and "0.0.1" in m and effect in m for m in messages)
+    assert any(f"{library} 0.0.1" in m and effect in m for m in messages)
 
 
 def test_from_json_warns_on_pre_v2_json(load_test_data, tmp_path):
     """`from_json` warns on a JSON written before v2.0.0 (no library versions recorded)."""
     json_path, serialized = _write_json(load_test_data, tmp_path)
     serialized["MatFold"] = "v1.3.3"
-    del serialized["pymatgen"], serialized["spglib"], serialized["numpy"]
+    del serialized["library_versions"]
     messages = _from_json_warnings(load_test_data, json_path, serialized)
     assert any("v1.3.3" in m and "2.0.0" in m for m in messages)
 
@@ -927,7 +1047,7 @@ def test_from_json_bulk_dict_checksum_error_names_v2_change(load_test_data, tmp_
     cifs, data = load_test_data
     json_path, serialized = _write_json(load_test_data, tmp_path)
     serialized["MatFold"] = "v1.3.3"
-    del serialized["pymatgen"], serialized["spglib"], serialized["numpy"]
+    del serialized["library_versions"]
     old = hashlib.md5()  # the checksum formula before v2.0.0: keys without a separator
     for key in sorted(cifs):
         old.update(key.encode("utf-8"))
@@ -982,7 +1102,7 @@ def test_from_json_does_not_rewrite_source_json(load_test_data, tmp_path):
     )
     (json_path,) = _split_jsons(tmp_path)
     serialized = json.loads(json_path.read_text())
-    serialized["pymatgen"] = "0.0.1"
+    serialized["library_versions"]["pymatgen"] = "0.0.1"
     json_path.write_text(json.dumps(serialized, indent=4))
     written = json_path.read_bytes()
     csvs = _split_files(tmp_path, ".csv")

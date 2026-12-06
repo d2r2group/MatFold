@@ -8,9 +8,9 @@ dynamic = ["version"]
 dependencies = [
     'numpy>=1.25',
     'pandas>=2.0',
-    'pymatgen>=2024'
+    'pymatgen>=2026.9.23'
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Peter Schindler", email = "p.schindler@northeastern.edu"},
     {name = "Matthew D. Witman", email = "mwitman@sandia.gov"}
@@ -24,7 +24,6 @@ license = {file = "LICENSE.md"}
 keywords = ["machine learning", "materials science", "cross-validation", "generalization error"]
 classifiers = [
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

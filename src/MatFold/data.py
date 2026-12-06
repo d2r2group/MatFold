@@ -2,7 +2,8 @@
 
 Public names:
 
-- `SYMPREC` may be set, as `MatFold.data.SYMPREC = ...`; `MatFold.__init__` reads it.
+- `SYMPREC` may be set, as `MatFold.data.SYMPREC = ...`; `MatFold.__init__` reads it and records
+  it in the split JSON.
 - `cifs_to_dict` (also importable as `from MatFold import cifs_to_dict`).
 """
 
@@ -24,7 +25,7 @@ from ._version import __version__
 
 # Symmetry tolerance (in Å) of pymatgen's `SpacegroupAnalyzer`, which determines the `sgnum`,
 # `pointgroup` and `crystalsys` labels. May be set (`MatFold.data.SYMPREC = ...`) before
-# constructing a `MatFold`.
+# constructing a `MatFold`; the split JSON records the value used.
 SYMPREC = 0.1
 
 # Methods by which an ASE `Atoms`-like object is recognized (duck typing; `ase` is never imported).
@@ -41,12 +42,14 @@ _AS_DICT_META_KEYS = ("@module", "@class", "@version")
 # JSONs written by earlier versions (global RNG, naive branch) may not reproduce their splits.
 _FIRST_REPRODUCIBLE_VERSION = (2, 0, 0)
 
-# Libraries whose versions affect the splits, recorded in the JSON, with what they affect:
-# pymatgen and spglib the symmetry labels, numpy the random draws (NEP 19 does not promise a
-# stable `Generator` stream across versions).
-_RECORDED_LIBRARIES = ("pymatgen", "spglib", "numpy")
+# Libraries whose versions affect the splits, recorded under one JSON key, with what they affect:
+# pymatgen (a wrapper around pymatgen-core, which holds the code) and spglib the symmetry labels,
+# numpy the random draws (NEP 19 does not promise a stable `Generator` stream across versions).
+_LIBRARY_VERSIONS_KEY = "library_versions"
+_RECORDED_LIBRARIES = ("pymatgen", "pymatgen-core", "spglib", "numpy")
 _RECORDED_LIBRARY_EFFECTS = {
     "pymatgen": "Symmetry labels",
+    "pymatgen-core": "Symmetry labels",
     "spglib": "Symmetry labels",
     "numpy": "Random draws",
 }
@@ -96,18 +99,26 @@ def cifs_to_dict(directory: str | os.PathLike) -> dict[str, dict[str, Any]]:
     """Convert a directory of cif files into a dictionary.
 
     With keys '<filename>' (of `<filename>.cif`) and values 'pymatgen dictionary'
-    (parsed from `<filename>.cif`).
+    (parsed from `<filename>.cif`). The extension is matched case-insensitively, and only
+    the final one is removed (`a.cif.cif` -> `a.cif`).
 
     :param directory: Directory where cif files are stored
-    :return: Dictionary of cif files with keys '<filename>' (of `<filename>.cif`).
-    Can be used as input `bulk_dict` to `MatFold` class
+    :return: Dictionary of cif files with keys '<filename>' (of `<filename>.cif`), in file
+    name order. Can be used as input `bulk_dict` to `MatFold` class
+    :raises ValueError: If two files differ only in the case of their extension
+    (e.g. `a.cif` and `a.CIF`).
     """
     output_dict = {}
-    for x in os.listdir(directory):
-        if x.endswith(".cif"):
-            output_dict[x.split(".cif")[0]] = Structure.from_file(
-                os.path.join(directory, x),
-            ).as_dict()
+    for x in sorted(os.listdir(directory)):
+        name, extension = os.path.splitext(x)
+        if extension.lower() != ".cif":
+            continue
+        if name in output_dict:
+            raise ValueError(
+                f"Error: {directory} holds several cif files named `{name}` "
+                "(differing only in the case of their extension)."
+            )
+        output_dict[name] = Structure.from_file(os.path.join(directory, x)).as_dict()
     return output_dict
 
 
@@ -278,12 +289,14 @@ def _json_param_default(obj: Any) -> Any:
 def _written_before_v2(serialized_dict: dict) -> bool:
     """Return whether a loaded MatFold JSON was written before v2.0.0.
 
-    Every JSON since v2.0.0 records library versions; checking for them as well keeps
-    development builds before the v2.0.0 tag (which report e.g. v1.3.4.dev1) from counting.
+    Every JSON since v2.0.0 records library versions under `library_versions`; checking for
+    that key as well keeps development builds before the v2.0.0 tag (which report e.g.
+    v1.3.4.dev1) from counting, unless they predate the key.
     """
     json_version = str(serialized_dict.get("MatFold", "unknown"))
-    return _version_tuple(json_version) < _FIRST_REPRODUCIBLE_VERSION and not any(
-        lib in serialized_dict for lib in _RECORDED_LIBRARIES
+    return (
+        _version_tuple(json_version) < _FIRST_REPRODUCIBLE_VERSION
+        and _LIBRARY_VERSIONS_KEY not in serialized_dict
     )
 
 
@@ -302,15 +315,50 @@ def _warn_on_json_versions(serialized_dict: dict, json_file: str | os.PathLike) 
             UserWarning,
             stacklevel=3,
         )
+    recorded = serialized_dict.get(_LIBRARY_VERSIONS_KEY, {})
     for library in _RECORDED_LIBRARIES:
-        if library not in serialized_dict:
+        if library not in recorded:
             continue
         installed = _installed_version(library)
-        if serialized_dict[library] != installed:
+        if recorded[library] != installed:
             warnings.warn(
-                f"MatFold JSON {json_file} was written with {library} {serialized_dict[library]}, "
+                f"MatFold JSON {json_file} was written with {library} {recorded[library]}, "
                 f"but {library} {installed} is installed. {_RECORDED_LIBRARY_EFFECTS[library]} "
                 "(and so the splits) may differ.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+
+def _warn_on_json_constants(
+    serialized_dict: dict, json_file: str | os.PathLike, greedy_fill_attempts: int
+) -> None:
+    """Warn if the JSON recorded a split-changing constant that differs from its current value.
+
+    `symprec` (from `SYMPREC`) changes the symmetry labels. `greedy_fill_attempts` (the current
+    `MatFold.labels.GREEDY_FILL_ATTEMPTS`, passed in) changes which labels a
+    train/validation/test split holds out; nested and leave-one-out splits use no greedy fill,
+    so it is not checked for them. A JSON without these fields gives no warning.
+
+    :param serialized_dict: Loaded MatFold JSON.
+    :param json_file: Path of the JSON, for the warning messages.
+    :param greedy_fill_attempts: Current value of `MatFold.labels.GREEDY_FILL_ATTEMPTS`.
+    """
+    current = {"symprec": SYMPREC}
+    if (
+        serialized_dict.get("split_function_called")
+        == "create_train_validation_test_splits"
+    ):
+        current["greedy_fill_attempts"] = greedy_fill_attempts
+    effects = {
+        "symprec": "`MatFold.data.SYMPREC` is {}. Symmetry labels",
+        "greedy_fill_attempts": "`MatFold.labels.GREEDY_FILL_ATTEMPTS` is {}. Held-out labels",
+    }
+    for name, value in current.items():
+        if name in serialized_dict and serialized_dict[name] != value:
+            warnings.warn(
+                f"MatFold JSON {json_file} was written with {name} {serialized_dict[name]}, but "
+                f"{effects[name].format(value)} (and so the splits) may differ.",
                 UserWarning,
                 stacklevel=3,
             )

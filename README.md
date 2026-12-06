@@ -50,7 +50,9 @@ a dictionary for initialization:
 The dataframe `df` has to contain as a first column the strings of either form `<structureid>` or
 `<structureid>:<structuretag>` (where `<structureid>` refers to a bulk ID and `<structuretag>` 
 refers to an identifier of a derivative structure). All other columns are optional and are 
-retained during the splitting process by default. Columns may hold objects such as pymatgen `Structure`s,
+retained during the splitting process by default; none may be named like the split label columns that
+`MatFold` adds (`structureid`, `composition`, `chemsys`, `sgnum`, `pointgroup`, `crystalsys`, `elements`,
+`nelements`, `periodictablerows`, `periodictablegroups`). Columns may hold objects such as pymatgen `Structure`s,
 ASE `Atoms` or numpy arrays: the DataFrames returned by `create_train_validation_test_splits` and
 `create_loo_split` hold the original objects, while the written CSV files hold their string form
 (`create_nested_splits` only writes CSV files).
@@ -87,7 +89,8 @@ structural holdout strategies when creating their splits. The available splittin
 
 The symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) come from pymatgen's `SpacegroupAnalyzer` with a
 symmetry tolerance `symprec` of 0.1 Å (the constant `MatFold.data.SYMPREC`; to change it, set
-`MatFold.data.SYMPREC = ...` before constructing a `MatFold`).
+`MatFold.data.SYMPREC = ...` before constructing a `MatFold`). The split JSON records the value used
+(see [Reproducibility](#reproducibility)).
 
 Further, the user can analyze the distribution of unique split values and the corresponding 
 fraction (prevalence) in the dataset by using the class function `split_statistics`. 
@@ -122,6 +125,8 @@ Every material holding a held-out label goes to that set, so no train or validat
   exceed the target, checks a limited number of sets (`MatFold.labels.SEARCH_CHECK_BUDGET`) and otherwise raises a
   `ValueError`; lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance` in that case. Both
   constants may be set (*e.g.*, `MatFold.labels.SEARCH_CHECK_BUDGET = 1_000_000`) and are read at split time.
+  `GREEDY_FILL_ATTEMPTS` changes the split, so the split JSON records it; `SEARCH_CHECK_BUDGET` only decides
+  whether a split raises and is not recorded.
 - `fraction_tolerance` bounds the test fraction (of the whole data set) and the validation fraction of the
   train+validation data, both bounds included. The train fraction is not checked on its own, so it can miss
   `train_fraction` by more than the tolerance.
@@ -148,11 +153,17 @@ so the file it reads stays unchanged.
 A split depends only on `seed`, the data and the parameters of that call, not on splits made earlier on the
 same `MatFold` instance. `MatFold` neither seeds nor uses the global `random` and `np.random` streams.
 
-The JSON also records the installed `MatFold`, `pymatgen`, `spglib` and `numpy` versions, since the symmetry
-labels (`sgnum`, `pointgroup`, `crystalsys`) can change between pymatgen/spglib versions, and numpy does not
-promise the same random stream across versions. `from_json` issues a `UserWarning` when
+The JSON also records the `MatFold` version that wrote it and, under `library_versions`, the installed `pymatgen`,
+`pymatgen-core` (which holds pymatgen's code), `spglib` and `numpy` versions, since the symmetry labels (`sgnum`,
+`pointgroup`, `crystalsys`) can change between pymatgen/spglib versions, and numpy does not promise the same random
+stream across versions. It also records the constants that change splits:
+`symprec` (`MatFold.data.SYMPREC`, the value used when the `MatFold` was constructed) and, for train/validation/test
+splits, `greedy_fill_attempts` (`MatFold.labels.GREEDY_FILL_ATTEMPTS`, the value at split time).
+`from_json` issues a `UserWarning` when
 
-- the JSON's pymatgen, spglib or numpy version differs from the installed one;
+- a version in the JSON's `library_versions` differs from the installed one;
+- the JSON's `symprec` differs from `MatFold.data.SYMPREC`, or its `greedy_fill_attempts` from
+  `MatFold.labels.GREEDY_FILL_ATTEMPTS` (set them to the JSON's values to reproduce its splits);
 - the JSON was written before `MatFold` v2.0.0 (its splits may differ; install the version that wrote it to
   regenerate them);
 - the JSON holds no data checksums while `enforce_checksums=True` (then `df` and `bulk_dict` cannot be checked).
@@ -204,7 +215,9 @@ def cifs_to_dict(directory: str | os.PathLike) -> dict[str, dict[str, Any]]
 ```
 
 Converts a directory of cif files into a dictionary with keys '\<filename>' (of `<filename>.cif`) 
-and values 'pymatgen dictionary' (parsed from `<filename>.cif`)
+and values 'pymatgen dictionary' (parsed from `<filename>.cif`). The extension is matched
+case-insensitively, and only the final one is removed (`a.cif.cif` gives the key `a.cif`). Two files that differ
+only in the case of their extension (`a.cif`, `a.CIF`) raise a `ValueError`.
 
 **Arguments**:
 
@@ -212,7 +225,7 @@ and values 'pymatgen dictionary' (parsed from `<filename>.cif`)
 
 **Returns**:
 
-Dictionary of cif files with keys '\<filename>' (of `<filename>.cif`).
+Dictionary of cif files with keys '\<filename>' (of `<filename>.cif`), in file name order.
 Can be used as input `bulk_dict` to `MatFold` class.
 
 ### Class `MatFold`
@@ -255,7 +268,8 @@ MatFold class constructor
 
 - `df`: Pandas dataframe with the first column containing strings of either form `<structureid>` or
 `<structureid>:<structuretag>` (where \<structureid> refers to a bulk ID and \<structuretag> refers to
-an identifier of a derivative structure). It must not be empty and its index must be unique. All other columns
+an identifier of a derivative structure). It must not be empty, its index must be unique, and no column may be
+named like a split label column (see above). All other columns
 are optional and may be retained specifying the `cols_to_keep` parameter described below.
 - `bulk_dict`: Dictionary containing \<structureid> as keys (strings) and the corresponding bulk structure as
 values: a pymatgen `Structure`, an ASE `Atoms` (converted to a `Structure`; `ase` itself is not imported;
@@ -299,7 +313,8 @@ previously generated by the `create_nested_splits`, `create_train_validation_tes
 or `create_loo_split` methods. The same `df` and `bulk_dict` used during the original 
 split creation must be provided to guarantee that the exact splits are regenerated.
 Each JSON reproduces its own split, regardless of the splits made before it on the same instance.
-A `UserWarning` is issued on a pymatgen/spglib/numpy version mismatch, for a JSON written before v2.0.0,
+A `UserWarning` is issued on a pymatgen/pymatgen-core/spglib/numpy version mismatch, a `symprec` or `greedy_fill_attempts`
+mismatch, for a JSON written before v2.0.0,
 and for a JSON without data checksums when `enforce_checksums=True` (see [Reproducibility](#reproducibility)).
 
 **Arguments**:

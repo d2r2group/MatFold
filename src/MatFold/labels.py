@@ -4,7 +4,8 @@ Public constants:
 
 - `VALID_SPLIT_TYPES`, `SPLIT_LABEL_COLUMNS` and `MULTI_LABEL_SPLIT_TYPES` are read-only.
 - `GREEDY_FILL_ATTEMPTS` and `SEARCH_CHECK_BUDGET` may be set, as
-  `MatFold.labels.GREEDY_FILL_ATTEMPTS = ...`; they are read at split time.
+  `MatFold.labels.GREEDY_FILL_ATTEMPTS = ...`; they are read at split time. The split JSON of a
+  train/validation/test split records `GREEDY_FILL_ATTEMPTS`.
 """
 
 from __future__ import annotations

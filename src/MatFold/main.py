@@ -15,9 +15,10 @@ import numpy as np
 import pandas as pd
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-from . import data
+from . import data, labels
 from ._version import __version__
 from .data import (
+    _LIBRARY_VERSIONS_KEY,
     _RECORDED_LIBRARIES,
     _bulk_dict_checksum,
     _create_and_save_split_dfs,
@@ -26,6 +27,7 @@ from .data import (
     _json_param_default,
     _split_path,
     _to_structure,
+    _warn_on_json_constants,
     _warn_on_json_versions,
     _written_before_v2,
 )
@@ -92,7 +94,10 @@ class MatFold:
 
         :param df: Pandas dataframe with the first column containing strings of either form `<structureid>` or
         `<structureid>:<structuretag>` (where <structureid> refers to a bulk ID and <structuretag> refers to
-        an identifier of a derivative structure). It must not be empty and its index must be unique. All other
+        an identifier of a derivative structure). It must not be empty, its index must be unique, and no
+        column may be named like a split label column (`structureid`, `composition`, `chemsys`, `sgnum`,
+        `pointgroup`, `crystalsys`, `elements`, `nelements`, `periodictablerows`,
+        `periodictablegroups`), since MatFold adds those. All other
         columns are optional and may be retained specifying the `cols_to_keep` parameter described below. Columns may hold objects (e.g. pymatgen `Structure`s, ASE
         `Atoms` or numpy arrays): the DataFrames returned by `create_train_validation_test_splits` and
         `create_loo_split` hold the original objects, while the written CSV files hold their string form.
@@ -127,9 +132,19 @@ class MatFold:
                 "Error: The index of `df` has duplicate values; MatFold identifies rows by index. "
                 "Use e.g. `df.reset_index(drop=True)`.",
             )
+        clashing = [col for col in df.columns if col in SPLIT_LABEL_COLUMNS]
+        if clashing:
+            raise ValueError(
+                f"Error: `df` has columns named like MatFold's split label columns, {clashing}, "
+                "which MatFold would overwrite. Rename or drop them.",
+            )
         self.serialized: dict = {"MatFold": f"v{__version__}"}
-        for library in _RECORDED_LIBRARIES:
-            self.serialized[library] = _installed_version(library)
+        self.serialized[_LIBRARY_VERSIONS_KEY] = {
+            library: _installed_version(library) for library in _RECORDED_LIBRARIES
+        }
+        # Read once, so the symmetry labels and the JSON use the same value.
+        symprec = data.SYMPREC
+        self.serialized["symprec"] = symprec
         if write_data_checksums:
             self.serialized["data_checksums"] = [
                 _df_checksum(df),
@@ -182,7 +197,7 @@ class MatFold:
         }
 
         space_groups = {
-            id_: SpacegroupAnalyzer(structures[id_], symprec=data.SYMPREC)
+            id_: SpacegroupAnalyzer(structures[id_], symprec=symprec)
             for id_ in unique_structures
         }
 
@@ -318,12 +333,15 @@ class MatFold:
         A split depends only on `seed`, the inputs and the call's own parameters, not on splits
         made before it on the same instance, so every JSON reproduces its own split. The
         library versions matter too: symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) can
-        change between pymatgen/spglib versions. A `UserWarning` is issued when the JSON's
-        pymatgen or spglib version differs from the installed one, when the JSON was written
-        before MatFold v2.0.0 (its splits may differ; use the MatFold version that wrote it to
-        regenerate them), and when it holds no `data_checksums` while `enforce_checksums` is
-        `True` (then nothing is checked). The numpy version is recorded too and also warned on, since
-        numpy does not promise the same random stream across versions.
+        change between pymatgen/spglib versions, and numpy does not promise the same random
+        stream across versions. The JSON records them under `library_versions` (`pymatgen`,
+        `pymatgen-core`, `spglib`, `numpy`). A `UserWarning` is issued when one of them differs
+        from the installed version, when the JSON was written before MatFold v2.0.0 (its splits
+        may differ; use the MatFold version that wrote it to regenerate them), and when it holds
+        no `data_checksums` while `enforce_checksums` is `True` (then nothing is checked). The
+        split-changing constants are recorded too: a warning is issued when the JSON's `symprec` differs from
+        `MatFold.data.SYMPREC`, or, for a `create_train_validation_test_splits` JSON, its
+        `greedy_fill_attempts` from `MatFold.labels.GREEDY_FILL_ATTEMPTS`.
 
         :param df: Pandas dataframe with the first column containing strings of either form
         `<structureid>` or `<structureid>:<structuretag>` (where <structureid> refers to a
@@ -356,6 +374,7 @@ class MatFold:
             serialized_dict = json.load(f)
 
         _warn_on_json_versions(serialized_dict, json_file)
+        _warn_on_json_constants(serialized_dict, json_file, labels.GREEDY_FILL_ATTEMPTS)
         has_checksums = "data_checksums" in serialized_dict
         if enforce_checksums and not has_checksums:
             warnings.warn(
@@ -432,11 +451,11 @@ class MatFold:
         for `index`), sorted, and the fraction of materials holding each label in the entire dataset.
         """
         split_type = _canonical_split_type(split_type)
-        labels = self.df[split_type]
+        values = self.df[split_type]
         if split_type in MULTI_LABEL_SPLIT_TYPES:
             # Count each label once per material.
-            labels = labels.map(lambda row: list(dict.fromkeys(row))).explode()
-        counts = labels.value_counts()
+            values = values.map(lambda row: list(dict.fromkeys(row))).explode()
+        counts = values.value_counts()
         return {label: int(n) / len(self.df) for label, n in sorted(counts.items())}
 
     def create_train_validation_test_splits(
@@ -555,12 +574,14 @@ class MatFold:
             "default_validation",
         )
         # `default_train` labels apply to both steps (test, then validation split type).
-        for parameter_name, labels, split_types in [
+        for parameter_name, default_labels, split_types in [
             ("default_train", default_train, {split_type_test, split_type_validation}),
             ("default_validation", default_validation, {split_type_validation}),
             ("default_test", default_test, {split_type_test}),
         ]:
-            _warn_on_absent_labels(self.df, labels, sorted(split_types), parameter_name)
+            _warn_on_absent_labels(
+                self.df, default_labels, sorted(split_types), parameter_name
+            )
 
         path_base = _split_path(
             output_dir,
@@ -1353,9 +1374,14 @@ class MatFold:
         with them), in signature order. They are deep-copied, so later changes to the caller's
         objects don't reach the JSON. The text is made here, before the split runs, so an
         unserializable parameter raises before any file is written. Paths become strings and
-        numpy scalars Python numbers.
+        numpy scalars Python numbers. A train/validation/test split also records
+        `GREEDY_FILL_ATTEMPTS` as it is now, since it is read at split time.
         """
         serialized = dict(self.serialized)
+        # `self.serialized` holds the previous successful call, which may have recorded it.
+        serialized.pop("greedy_fill_attempts", None)
+        if split_function == "create_train_validation_test_splits":
+            serialized["greedy_fill_attempts"] = labels.GREEDY_FILL_ATTEMPTS
         serialized["split_function_called"] = split_function
         serialized["split_parameters"] = copy.deepcopy(split_parameters)
         return serialized, json.dumps(serialized, indent=4, default=_json_param_default)
