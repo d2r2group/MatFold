@@ -86,7 +86,8 @@ structural holdout strategies when creating their splits. The available splittin
 - `periodictablegroups` (or `ptgroups`)
 
 The symmetry labels (`sgnum`, `pointgroup`, `crystalsys`) come from pymatgen's `SpacegroupAnalyzer` with a
-symmetry tolerance `symprec` of 0.1 Å (the constant `MatFold.main.SYMPREC`).
+symmetry tolerance `symprec` of 0.1 Å (the constant `MatFold.data.SYMPREC`; to change it, set
+`MatFold.data.SYMPREC = ...` before constructing a `MatFold`).
 
 Further, the user can analyze the distribution of unique split values and the corresponding 
 fraction (prevalence) in the dataset by using the class function `split_statistics`. 
@@ -115,11 +116,12 @@ Every material holding a held-out label goes to that set, so no train or validat
   element-type splits (`elements`, `periodictablerows`, `periodictablegroups`), they tend to lie above the target,
   because every held-out element sends all materials containing it to that set.
 - If no fill meets the target fraction and minimum label count after a fixed number of reshuffles
-  (`MatFold.main.GREEDY_FILL_ATTEMPTS`), split types with one label per material (all but the element-type ones)
+  (`MatFold.labels.GREEDY_FILL_ATTEMPTS`), split types with one label per material (all but the element-type ones)
   try a fill that starts from the `n_test_min` smallest labels; if even those exceed the target, no split exists
   and a `ValueError` is raised at once. Otherwise a combination search runs. It skips label sets that already
-  exceed the target, checks a limited number of sets (`MatFold.main.SEARCH_CHECK_BUDGET`) and otherwise raises a
-  `ValueError`; lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance` in that case.
+  exceed the target, checks a limited number of sets (`MatFold.labels.SEARCH_CHECK_BUDGET`) and otherwise raises a
+  `ValueError`; lower `n_test_min` (or `n_validation_min`) or raise `fraction_tolerance` in that case. Both
+  constants may be set (*e.g.*, `MatFold.labels.SEARCH_CHECK_BUDGET = 1_000_000`) and are read at split time.
 - `fraction_tolerance` bounds the test fraction (of the whole data set) and the validation fraction of the
   train+validation data, both bounds included. The train fraction is not checked on its own, so it can miss
   `train_fraction` by more than the tolerance.

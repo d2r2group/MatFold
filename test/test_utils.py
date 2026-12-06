@@ -8,13 +8,12 @@ import pandas as pd
 import pytest
 
 from MatFold import MatFold
+from MatFold.data import _create_and_save_split_dfs
+from MatFold.labels import VALID_SPLIT_TYPES, _canonical_split_type
 from MatFold.utils import (
-    VALID_SPLIT_TYPES,
-    KFold,
-    _canonical_split_type,
+    _KFold,
     _check_split_dfs,
     _check_split_indices_passed,
-    _create_and_save_split_dfs,
     _validate_inputs,
     _validate_train_validation_test_fractions,
 )
@@ -213,8 +212,8 @@ def test_check_split_dfs(load_sgnum_test_data):
 
 
 def test_kfold():
-    """Test the KFold class by checking if it creates the correct number of splits with no overlap."""
-    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    """Test the _KFold class by checking if it creates the correct number of splits with no overlap."""
+    kf = _KFold(n_splits=5, shuffle=True, random_state=42)
     data = pd.DataFrame({"A": range(20), "B": range(20)})
     splits = list(kf.split(data))
     assert len(splits) == 5
@@ -260,11 +259,11 @@ def test_kfold():
     ],
 )
 def test_kfold_golden(n_samples, n_splits, seed, expected):
-    """`KFold` gives exactly the folds of MatFold v1.3.3 (and scikit-learn), which the nested splits rely on.
+    """`_KFold` gives exactly the folds of MatFold v1.3.3 (and scikit-learn), which the nested splits rely on.
 
     `seed=None` means no shuffle.
     """
-    kf = KFold(n_splits=n_splits, shuffle=seed is not None, random_state=seed)
+    kf = _KFold(n_splits=n_splits, shuffle=seed is not None, random_state=seed)
     folds = [
         (train.tolist(), test.tolist())
         for train, test in kf.split(list(range(n_samples)))
@@ -273,14 +272,14 @@ def test_kfold_golden(n_samples, n_splits, seed, expected):
 
 
 def test_kfold_invalid_arguments():
-    """`KFold` rejects fewer than 2 folds, more folds than samples, and a seed without shuffling."""
+    """`_KFold` rejects fewer than 2 folds, more folds than samples, and a seed without shuffling."""
     for n_splits in (1, 2.5):
         with pytest.raises(ValueError, match="at least 2"):
-            KFold(n_splits=n_splits)
+            _KFold(n_splits=n_splits)
     with pytest.raises(ValueError, match="no effect"):
-        KFold(n_splits=2, random_state=0)
+        _KFold(n_splits=2, random_state=0)
     with pytest.raises(ValueError, match="greater than the number of samples"):
-        list(KFold(n_splits=4).split([1, 2, 3]))
+        list(_KFold(n_splits=4).split([1, 2, 3]))
 
 
 def test_canonical_split_type():

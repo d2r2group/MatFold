@@ -50,6 +50,25 @@ def load_test_data():
     return cifs, pd.read_csv(TEST_DIR / "test.csv", header=None)
 
 
+def test_symprec_set_on_its_module_is_used(load_test_data, monkeypatch):
+    """Setting `MatFold.data.SYMPREC` changes the tolerance `MatFold` passes to pymatgen."""
+    import MatFold.data as data_module
+    import MatFold.main as main_module
+
+    used = set()
+    analyzer = main_module.SpacegroupAnalyzer
+
+    def recording_analyzer(structure, symprec):
+        used.add(symprec)
+        return analyzer(structure, symprec=symprec)
+
+    monkeypatch.setattr(main_module, "SpacegroupAnalyzer", recording_analyzer)
+    monkeypatch.setattr(data_module, "SYMPREC", 0.05)
+    cifs, df = load_test_data
+    MatFold(df.head(5), cifs)
+    assert used == {0.05}
+
+
 @pytest.fixture(scope="module")
 def mf():
     """A `MatFold` instance on the test data that keeps the split label columns."""

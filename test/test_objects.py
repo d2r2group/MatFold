@@ -311,7 +311,7 @@ def test_nested_as_dict_objects_checksum(small_test_data):
     from pymatgen.core import Lattice
     from pymatgen.electronic_structure.core import Magmom
 
-    from MatFold.main import _df_checksum
+    from MatFold.data import _df_checksum
 
     def with_magmoms(z):
         structure = Structure(
@@ -345,7 +345,7 @@ class _FakeAtoms:
 
 def test_atoms_without_3d_cell_raises():
     """An ASE-like `Atoms` with a zero cell (a molecule) raises a clear `ValueError`."""
-    from MatFold.main import _to_structure
+    from MatFold.data import _to_structure
 
     with pytest.raises(ValueError, match="without a 3D cell"):
         _to_structure(_FakeAtoms(np.zeros((3, 3))), "molecule")
@@ -356,7 +356,7 @@ def test_atoms_without_3d_cell_raises():
 
 def test_bulk_dict_checksum_separates_keys():
     """Key sets that concatenate to the same string differ; non-string keys raise."""
-    from MatFold.main import _bulk_dict_checksum
+    from MatFold.data import _bulk_dict_checksum
 
     assert _bulk_dict_checksum({"ab": 0, "c": 0}) != _bulk_dict_checksum(
         {"a": 0, "bc": 0}

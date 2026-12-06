@@ -1,69 +1,32 @@
-"""Utility functions for MatFold class that verify input parameters and split indices.
-
-Further contains a minimal `KFold` that gives the same folds as the `KFold` class of
-scikit-learn, to remove the package dependency.
-
-BSD 3-Clause License
-
-Copyright (c) 2007-2024 The scikit-learn developers.
-All rights reserved.
-
-"""
+"""Utility functions for the MatFold class: input validation, split checks and `_KFold`."""
 
 from __future__ import annotations
 
 import collections
 import numbers
-import os
 import warnings
 from collections.abc import Iterator, Sized
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-
-VALID_SPLIT_TYPES = {
-    "index": "index",
-    "random": "index",
-    "structureid": "structureid",
-    "structure": "structureid",
-    "composition": "composition",
-    "comp": "composition",
-    "chemsys": "chemsys",
-    "chemicalsystem": "chemsys",
-    "sgnum": "sgnum",
-    "spacegroup": "sgnum",
-    "spacegroupnumber": "sgnum",
-    "pointgroup": "pointgroup",
-    "pg": "pointgroup",
-    "pointgroupnumber": "pointgroup",
-    "pointgroupsymbol": "pointgroup",
-    "pgsymbol": "pointgroup",
-    "crystalsys": "crystalsys",
-    "crystalsystem": "crystalsys",
-    "elements": "elements",
-    "elems": "elements",
-    "periodictablerows": "periodictablerows",
-    "ptrows": "periodictablerows",
-    "periodictablegroups": "periodictablegroups",
-    "ptgroups": "periodictablegroups",
-}
+from .labels import (
+    MULTI_LABEL_SPLIT_TYPES,
+    _canonical_split_type,
+    _get_unique_split_possibilities,
+    _has_any_label,
+)
 
 
-def _canonical_split_type(split_type: str) -> str:
-    """Return the label column of `split_type`, one of its aliases with any underscores.
-
-    :raises ValueError: If `split_type` is not a known split type.
-    """
-    key = split_type.replace("_", "")
-    if key not in VALID_SPLIT_TYPES:
-        raise ValueError(
-            f"Error: `split_type` must be one of the following: {VALID_SPLIT_TYPES.keys()}.",
-        )
-    return VALID_SPLIT_TYPES[key]
-
-
-class KFold:
+# `_KFold` gives the same folds as the `KFold` class of scikit-learn, to remove the package
+# dependency. It is derived from scikit-learn:
+#
+# BSD 3-Clause License
+#
+# Copyright (c) 2007-2024 The scikit-learn developers.
+# All rights reserved.
+class _KFold:
     """K-fold cross-validation iterator, with the same folds as scikit-learn's `KFold`.
 
     Each fold is the test set once, while the other k - 1 folds form the training set. The
@@ -119,129 +82,13 @@ class KFold:
             yield indices[~test_mask], indices[test_mask]
 
 
-def _check_split_dfs(
-    df: pd.DataFrame,
-    df_list: list[pd.DataFrame],
-    verbose: bool = True,
-) -> None:
-    """Check that there are no duplicates or overlaps in dfs in `df_list` and that the number of indices
-    in `df` is the same as in the combined dfs in `df_list`
-
-    :param df: DataFrame containing the dataset.
-    :param df_list: List of sub dataframes.
-    :param verbose: Whether to print out the lengths of the `df_list` dfs.
-    :return: None.
-    """
-    indices_list = [list(sub_df.index) for sub_df in df_list]
-    sizes_list = [len(lst) for lst in indices_list]
-
-    if verbose:
-        print(
-            f"Individual lengths of indices lists = {'+'.join([str(s) for s in sizes_list])} = {sum(sizes_list)}."
-            f" Original total length of dataframe indices = {len(df)}",
-        )
-
-    duplicates = [
-        len([item for item, count in collections.Counter(lst).items() if count > 1])
-        for lst in indices_list
-    ]
-    if np.sum(duplicates) != 0:
-        raise ValueError(
-            "Error: Duplicate indices detected within individual dfs: ",
-            duplicates,
-        )
-
-    if len(sum(indices_list, [])) != len(set(sum(indices_list, []))):
-        raise ValueError(
-            "Error: Some indices in the sub dataframes overlap with each other.",
-        )
-
-    if sum(sizes_list) != len(df):
-        raise ValueError(
-            f"Error: Non-equal num of indices in splits {sum(sizes_list)} vs. original {len(df)}.",
-        )
-
-
-def _create_and_save_split_dfs(
-    df: pd.DataFrame,
-    train_indices: list[int] | np.typing.NDArray[np.int64],
-    test_indices: list[int] | np.typing.NDArray[np.int64],
-    default_train_indices: list[int] | np.typing.NDArray[np.int64],
-    default_test_indices: list[int] | np.typing.NDArray[np.int64],
-    cols_to_keep: list[str],
-    path_base: str | os.PathLike | None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Create train and test dfs and save them as `<path_base>.train.csv` and `<path_base>.test.csv`.
-
-    :param df: DataFrame containing the dataset.
-    :param train_indices: List of train indices.
-    :param test_indices: List of test indices.
-    :param default_train_indices: List of indices that are part of the training set by default.
-    :param default_test_indices: List of indices that are part of the test set by default.
-    :param cols_to_keep: List of columns to keep in the splits.
-    :param path_base: Path of the output files without the `.train.csv` / `.test.csv` ending. If `None`,
-    no files are written.
-    :return: Tuple of train and test dataframes. Note that the returned dataframes will contain all columns regardless
-    of `cols_to_keep` (unlike the saved files which only contain the `cols_to_keep` columns).
-    """
-    # `list(...)`: the indices may be numpy arrays, for which `+` would add elementwise.
-    train_df = df.loc[
-        sorted(list(train_indices) + list(default_train_indices)), :
-    ].copy()
-    test_df = df.loc[sorted(list(test_indices) + list(default_test_indices)), :].copy()
-    if path_base is not None:
-        train_df.loc[:, cols_to_keep].to_csv(
-            f"{os.fspath(path_base)}.train.csv", header=True, index=False
-        )
-        test_df.loc[:, cols_to_keep].to_csv(
-            f"{os.fspath(path_base)}.test.csv", header=True, index=False
-        )
-    return train_df, test_df
-
-
-def _validate_train_validation_test_fractions(
-    train_fraction: float | None,
-    validation_fraction: float | None,
-    test_fraction: float | None,
-) -> tuple[float, float, float]:
-    """Validate train and test fractions and complete them.
-
-    `test_fraction` is required. If `validation_fraction` is omitted, it is the rest after train
-    and test (0.0 if train is omitted too); if only `train_fraction` is omitted, it is the rest
-    after validation and test.
-
-    :param train_fraction: Fraction of data for training.
-    :param validation_fraction: Fraction of data for validation.
-    :param test_fraction: Fraction of data for testing.
-    :return: Tuple of validated/completed train, validation and test fractions.
-    """
-    if test_fraction is None:
-        raise ValueError("Error: `test_fraction` needs to be defined.")
-    if validation_fraction is None and train_fraction is None:
-        validation_fraction = 0.0
-        train_fraction = 1.0 - test_fraction - validation_fraction
-    elif validation_fraction is None:
-        validation_fraction = 1.0 - test_fraction - train_fraction
-    elif train_fraction is None:
-        train_fraction = 1.0 - test_fraction - validation_fraction
-    if (
-        train_fraction <= 0.0
-        or train_fraction >= 1.0
-        or validation_fraction < 0.0
-        or validation_fraction >= 1.0
-        or test_fraction <= 0.0
-        or test_fraction >= 1.0
-    ):
-        raise ValueError(
-            "Error: `train_fraction` and `test_fraction` need to be "
-            "greater than 0.0 and less than 1.0. `validation_fraction` needs to be "
-            "greater than or equal to 0.0 and less than 1.0.",
-        )
-    if not np.isclose(train_fraction + validation_fraction + test_fraction, 1.0):
-        raise ValueError(
-            "Error: `train_fraction` plus `test_fraction` need to be equal to 1.0."
-        )
-    return train_fraction, validation_fraction, test_fraction
+def _as_list(value: Any) -> list:
+    """Return `value` as a new list: `[]` for `None`, `[value]` for a single int or str."""
+    if value is None:
+        return []
+    if isinstance(value, (numbers.Integral, str)):
+        return [value]
+    return list(value)
 
 
 def _validate_inputs(
@@ -291,6 +138,175 @@ def _validate_inputs(
                 )
 
 
+def _validate_train_validation_test_fractions(
+    train_fraction: float | None,
+    validation_fraction: float | None,
+    test_fraction: float | None,
+) -> tuple[float, float, float]:
+    """Validate train and test fractions and complete them.
+
+    `test_fraction` is required. If `validation_fraction` is omitted, it is the rest after train
+    and test (0.0 if train is omitted too); if only `train_fraction` is omitted, it is the rest
+    after validation and test.
+
+    :param train_fraction: Fraction of data for training.
+    :param validation_fraction: Fraction of data for validation.
+    :param test_fraction: Fraction of data for testing.
+    :return: Tuple of validated/completed train, validation and test fractions.
+    """
+    if test_fraction is None:
+        raise ValueError("Error: `test_fraction` needs to be defined.")
+    if validation_fraction is None and train_fraction is None:
+        validation_fraction = 0.0
+        train_fraction = 1.0 - test_fraction - validation_fraction
+    elif validation_fraction is None:
+        validation_fraction = 1.0 - test_fraction - train_fraction
+    elif train_fraction is None:
+        train_fraction = 1.0 - test_fraction - validation_fraction
+    if (
+        train_fraction <= 0.0
+        or train_fraction >= 1.0
+        or validation_fraction < 0.0
+        or validation_fraction >= 1.0
+        or test_fraction <= 0.0
+        or test_fraction >= 1.0
+    ):
+        raise ValueError(
+            "Error: `train_fraction` and `test_fraction` need to be "
+            "greater than 0.0 and less than 1.0. `validation_fraction` needs to be "
+            "greater than or equal to 0.0 and less than 1.0.",
+        )
+    if not np.isclose(train_fraction + validation_fraction + test_fraction, 1.0):
+        raise ValueError(
+            "Error: `train_fraction` plus `test_fraction` need to be equal to 1.0."
+        )
+    return train_fraction, validation_fraction, test_fraction
+
+
+def _check_default_labels_disjoint(**default_label_lists: list) -> None:
+    """Raise a `ValueError` if a label is in more than one of the given `default_*` lists.
+
+    :param default_label_lists: The `default_train`, `default_validation` and `default_test`
+    lists, by parameter name.
+    :raises ValueError: If two of the lists share a label.
+    """
+    names = list(default_label_lists)
+    for i, first in enumerate(names):
+        for second in names[i + 1 :]:
+            common = set(default_label_lists[first]) & set(default_label_lists[second])
+            if common:
+                raise ValueError(
+                    f"Error. Labels {sorted(common, key=str)} are in both `{first}` and `{second}`; "
+                    "a label can be put in only one set by default."
+                )
+
+
+def _check_kept_hold_no_default_label(
+    df: pd.DataFrame,
+    keep_n_elements_in_train: list[int],
+    split_type: str,
+    default_labels: list,
+    parameter_name: str,
+) -> None:
+    """Raise a `ValueError` if a material kept in train holds one of `default_labels`.
+
+    :param df: DataFrame containing the dataset.
+    :param keep_n_elements_in_train: Element counts whose materials are kept in train.
+    :param split_type: Split type of `default_labels`.
+    :param default_labels: The `default_validation` or `default_test` labels.
+    :param parameter_name: Name of the parameter holding `default_labels`, for the message.
+    :raises ValueError: If a kept material holds one of `default_labels`.
+    """
+    if not keep_n_elements_in_train or not default_labels:
+        return
+    clash = df["nelements"].isin(keep_n_elements_in_train) & _has_any_label(
+        df, split_type, default_labels
+    )
+    if clash.any():
+        label_set = set(default_labels)
+        rows = df.loc[clash, split_type]
+        held = {
+            label
+            for row in rows
+            for label in (row if split_type in MULTI_LABEL_SPLIT_TYPES else [row])
+            if label in label_set
+        }
+        raise ValueError(
+            f"Error. {int(clash.sum())} materials kept in train by `keep_n_elements_in_train` hold "
+            f"`{parameter_name}` labels {sorted(held, key=str)}, so they would be in train and "
+            f"{parameter_name.removeprefix('default_')} at once. Remove those labels from `{parameter_name}` "
+            "or change `keep_n_elements_in_train`."
+        )
+
+
+def _warn_on_absent_labels(
+    df: pd.DataFrame, labels: list, split_types: list[str], parameter_name: str
+) -> None:
+    """Warn about the `labels` that no material of `df` holds for any of `split_types`.
+
+    :param df: DataFrame containing the dataset.
+    :param labels: The labels of a `default_*` parameter.
+    :param split_types: Split types whose labels `labels` may be.
+    :param parameter_name: Name of the parameter holding `labels`, for the message.
+    """
+    if not labels:
+        return
+    present = set()
+    for split_type in split_types:
+        present.update(_get_unique_split_possibilities(df, [], split_type))
+    absent = [label for label in labels if label not in present]
+    if absent:
+        warnings.warn(
+            f"`{parameter_name}` labels {absent} are not {' or '.join(split_types)} labels of any "
+            "material and have no effect.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _check_split_dfs(
+    df: pd.DataFrame,
+    df_list: list[pd.DataFrame],
+    verbose: bool = True,
+) -> None:
+    """Check that there are no duplicates or overlaps in dfs in `df_list` and that the number of indices
+    in `df` is the same as in the combined dfs in `df_list`
+
+    :param df: DataFrame containing the dataset.
+    :param df_list: List of sub dataframes.
+    :param verbose: Whether to print out the lengths of the `df_list` dfs.
+    :return: None.
+    """
+    indices_list = [list(sub_df.index) for sub_df in df_list]
+    sizes_list = [len(lst) for lst in indices_list]
+
+    if verbose:
+        print(
+            f"Individual lengths of indices lists = {'+'.join([str(s) for s in sizes_list])} = {sum(sizes_list)}."
+            f" Original total length of dataframe indices = {len(df)}",
+        )
+
+    duplicates = [
+        len([item for item, count in collections.Counter(lst).items() if count > 1])
+        for lst in indices_list
+    ]
+    if np.sum(duplicates) != 0:
+        raise ValueError(
+            "Error: Duplicate indices detected within individual dfs: ",
+            duplicates,
+        )
+
+    if len(sum(indices_list, [])) != len(set(sum(indices_list, []))):
+        raise ValueError(
+            "Error: Some indices in the sub dataframes overlap with each other.",
+        )
+
+    if sum(sizes_list) != len(df):
+        raise ValueError(
+            f"Error: Non-equal num of indices in splits {sum(sizes_list)} vs. original {len(df)}.",
+        )
+
+
 def _check_split_indices_passed(
     train_indices: list[int],
     test_indices: list[int],
@@ -327,3 +343,27 @@ def _check_split_indices_passed(
         )
         return False
     return True
+
+
+def _check_no_label_leak(
+    train_df: pd.DataFrame,
+    split_type: str,
+    held_out_labels: list,
+    keep_n_elements_in_train: list[int],
+) -> None:
+    """Raise if a train material holds a held-out label, apart from `keep_n_elements_in_train` ones.
+
+    :param train_df: Train split (all columns).
+    :param split_type: String specifying the splitting type.
+    :param held_out_labels: Test labels, including `default_test` ones.
+    :param keep_n_elements_in_train: Element counts whose materials stay in train regardless.
+    :raises ValueError: If any other train material holds a held-out label.
+    """
+    leaked = _has_any_label(train_df, split_type, held_out_labels) & ~train_df[
+        "nelements"
+    ].isin(keep_n_elements_in_train)
+    if leaked.any():
+        raise ValueError(
+            f"Error. {int(leaked.sum())} train materials hold a held-out {split_type} label "
+            f"(first indices: {list(train_df.index[leaked][:5])})."
+        )

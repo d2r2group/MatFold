@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from MatFold import MatFold
-from MatFold.main import (
+from MatFold.labels import (
     _get_unique_split_possibilities,
     _get_split_set_indices,
     _get_train_test_indices,

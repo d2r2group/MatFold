@@ -173,8 +173,10 @@ def test_split_properties(request, monkeypatch, tmp_path, split_type, method, ke
     """
     data_name, fractions = SPLIT_CASES[split_type]
     if method == "search":
-        monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
-        monkeypatch.setattr("MatFold.main._smallest_first_fill", lambda *args: (0, []))
+        monkeypatch.setattr("MatFold.labels.GREEDY_FILL_ATTEMPTS", 0)
+        monkeypatch.setattr(
+            "MatFold.labels._smallest_first_fill", lambda *args: (0, [])
+        )
         if split_type == "index":
             data_name = (
                 "small_data"  # 1670 single-material labels exceed the search budget
@@ -230,7 +232,7 @@ def test_search_when_fill_cannot_reach_n_test_min(oxide_data, tmp_path, monkeypa
     With the greedy fill off (as when every fill stops short of five test labels), the search
     finds five.
     """
-    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.labels.GREEDY_FILL_ATTEMPTS", 0)
     df, bulk = oxide_data
     mf = MatFold(df, bulk, seed=0)
     *_, summary = _split(mf, tmp_path, "elements", n_test_min=5)
@@ -333,17 +335,17 @@ def test_impossible_split_raises(repo_data, tmp_path, monkeypatch):
     The search is counted instead of timed: it may not compute more than `SEARCH_CHECK_BUDGET`
     coverages.
     """
-    import MatFold.main as main
+    import MatFold.labels as labels
 
     n_counts = 0
-    count = main._LabelCoverage.count
+    count = labels._LabelCoverage.count
 
     def counted(self, state):
         nonlocal n_counts
         n_counts += 1
         return count(self, state)
 
-    monkeypatch.setattr(main._LabelCoverage, "count", counted)
+    monkeypatch.setattr(labels._LabelCoverage, "count", counted)
     df, bulk = repo_data
     mf = MatFold(df, bulk)
     with pytest.raises(ValueError, match="n_test_min"):
@@ -359,14 +361,14 @@ def test_impossible_split_raises(repo_data, tmp_path, monkeypatch):
     # Each greedy attempt counts once per label, plus its start and its result; the search once per check.
     assert (
         n_counts
-        <= main.GREEDY_FILL_ATTEMPTS * (n_labels + 2) + main.SEARCH_CHECK_BUDGET
+        <= labels.GREEDY_FILL_ATTEMPTS * (n_labels + 2) + labels.SEARCH_CHECK_BUDGET
     )
 
 
 def test_search_budget_error(repo_data, tmp_path, monkeypatch):
     """With the fills off, `index` labels on 1670 rows exhaust the search budget."""
-    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
-    monkeypatch.setattr("MatFold.main._smallest_first_fill", lambda *args: (0, []))
+    monkeypatch.setattr("MatFold.labels.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.labels._smallest_first_fill", lambda *args: (0, []))
     df, bulk = repo_data
     mf = MatFold(df, bulk)
     with pytest.raises(ValueError, match="gave up after 100000 checks"):
@@ -375,7 +377,7 @@ def test_search_budget_error(repo_data, tmp_path, monkeypatch):
 
 def test_leak_check_raises():
     """`_check_no_label_leak` raises on a train material with a held-out label, unless kept."""
-    from MatFold.main import _check_no_label_leak
+    from MatFold.utils import _check_no_label_leak
 
     train_df = pd.DataFrame(
         {
@@ -394,7 +396,7 @@ def test_leak_check_raises():
 
 def _coverage(split_type, rows, labels):
     """A `_LabelCoverage` over `rows` (labels per material) for the candidate `labels`."""
-    from MatFold.main import _LabelCoverage
+    from MatFold.labels import _LabelCoverage
 
     return _LabelCoverage(pd.DataFrame({split_type: rows}), split_type, labels, set())
 
@@ -405,7 +407,7 @@ def test_fraction_bounds_inclusive_at_both_ends(counts):
 
     In floats, `0.15 - 0.2 = -0.05000000000000002`, which rejected the lower bound.
     """
-    from MatFold.main import _select_test_labels
+    from MatFold.labels import _select_test_labels
 
     coverage = _coverage("sgnum", ["A"] * counts[0] + ["B"] * counts[1], ["A", "B"])
     chosen, _ = _select_test_labels(
@@ -438,10 +440,10 @@ def test_smallest_first_fill_finds_tight_single_label_split(monkeypatch, seed):
     It takes the 40 small labels (40 materials), then adds big ones while they bring the
     count closer to 208: three (190 materials, 43 labels).
     """
-    from MatFold.main import _select_test_labels
+    from MatFold.labels import _select_test_labels
 
-    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
-    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 0)
+    monkeypatch.setattr("MatFold.labels.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.labels.SEARCH_CHECK_BUDGET", 0)
     coverage = _small_and_big_labels()
     chosen, method = _select_test_labels(
         coverage,
@@ -463,11 +465,11 @@ def test_smallest_first_fill_detects_infeasible_split(monkeypatch):
 
     The 45 smallest labels hold 40 + 5 * 50 = 290 materials, above 260.
     """
-    from MatFold.main import _select_test_labels
+    from MatFold.labels import _select_test_labels
 
-    monkeypatch.setattr("MatFold.main.GREEDY_FILL_ATTEMPTS", 0)
+    monkeypatch.setattr("MatFold.labels.GREEDY_FILL_ATTEMPTS", 0)
     monkeypatch.setattr(
-        "MatFold.main.SEARCH_CHECK_BUDGET", 0
+        "MatFold.labels.SEARCH_CHECK_BUDGET", 0
     )  # the search must not run
     with pytest.raises(ValueError, match="No combination of split labels"):
         _select_test_labels(
@@ -488,9 +490,9 @@ def test_search_prunes_overshooting_combinations(monkeypatch):
     labels: every pair covers 30. All 4060 triples would exceed the budget of 1000 checks;
     with pruning the search stops after the pairs and reports that no combination exists.
     """
-    from MatFold.main import _search_test_labels, _select_test_labels
+    from MatFold.labels import _search_test_labels, _select_test_labels
 
-    monkeypatch.setattr("MatFold.main.SEARCH_CHECK_BUDGET", 1000)
+    monkeypatch.setattr("MatFold.labels.SEARCH_CHECK_BUDGET", 1000)
     labels = [f"L{i}" for i in range(30)]
     coverage = _coverage(
         "elements", [[label] for label in labels for _ in range(15)], labels
@@ -513,7 +515,7 @@ def test_search_finds_first_combination_in_order(seed):
     """The pruned search returns the first valid combination of a plain lexicographic walk."""
     from itertools import combinations
 
-    from MatFold.main import _search_test_labels
+    from MatFold.labels import _search_test_labels
 
     rng = np.random.default_rng(seed)
     labels = [f"L{i}" for i in range(8)]
