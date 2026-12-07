@@ -1,0 +1,3 @@
+prune .github
+prune .vscode
+exclude .gitignore

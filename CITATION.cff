@@ -42,6 +42,5 @@ keywords:
   - cross-validation
   - generalization error
 license: MIT
-commit: 897768f1795b83ce0cce72937027949b2959d3fd
-version: v1.2.3
-date-released: '2024-11-26'
+version: v2.0.0
+date-released: '2026-12-06'

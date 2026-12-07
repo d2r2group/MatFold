@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "MatFold"
 dynamic = ["version"]
 dependencies = [
-    'numpy',
-    'pandas',
-    'pymatgen>=2024'
+    'numpy>=1.26.4',
+    'pandas>=2.0',
+    'pymatgen>=2026.9.23'
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Peter Schindler", email = "p.schindler@northeastern.edu"},
     {name = "Matthew D. Witman", email = "mwitman@sandia.gov"}
@@ -24,9 +24,9 @@ license = {file = "LICENSE.md"}
 keywords = ["machine learning", "materials science", "cross-validation", "generalization error"]
 classifiers = [
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering",
     "Operating System :: Microsoft :: Windows",
@@ -39,7 +39,13 @@ classifiers = [
 Repository = "https://github.com/d2r2group/MatFold"
 
 [dependency-groups]
-dev = ["twine", "build", "pytest"]
+dev = [
+    "twine",
+    "build",
+    "pytest",
+    "ase",
+    "ruff==0.17.6",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
