@@ -13,6 +13,8 @@
 This is a Python package for gaining systematic insights into materials discovery models’ 
 performance through standardized, reproducible, and featurization-agnostic chemical and structural cross-validation protocols.
 
+Changes between versions are listed in the [CHANGELOG](CHANGELOG.md).
+
 Please, cite the following [paper](https://doi.org/10.1039/D4DD00250D) if you use the framework in your research:
 ```
 @article{Witman2025Mar,
